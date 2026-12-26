@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -28,8 +28,15 @@ from apps.core.incidents.errors import (
     RecoveryNotVerifiedError,
     ResourceNotFoundError,
 )
+from apps.core.incidents.investigation import investigate_and_persist
 from apps.core.incidents.recovery import evaluate_incident_recovery
-from careops_schemas import DataOrigin, IncidentState, Severity
+from careops_schemas import (
+    AIInvestigationReport,
+    DataOrigin,
+    IncidentState,
+    InvestigationPassType,
+    Severity,
+)
 
 router = APIRouter(prefix="/api/v1/incidents", tags=["incidents"])
 
@@ -40,6 +47,13 @@ class CreateIncidentRequest(BaseModel):
     asset_code: str = Field(min_length=1, max_length=64)
     severity: Severity = Severity.SEV_2
     summary: str = Field(min_length=1, max_length=500)
+
+
+class InvestigateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pass_type: InvestigationPassType = InvestigationPassType.INITIAL
+    force_deterministic: bool = False
 
 
 async def _serialize_incident_detail(
@@ -332,4 +346,27 @@ async def attempt_close_incident(incident_id: UUID) -> dict[str, Any]:
             "not verified for closure.",
             extra={"current_state": inc.state},
         )
+
+
+@router.post("/{incident_id}/investigate", response_model=AIInvestigationReport)
+async def investigate_incident(
+    incident_id: UUID,
+    req: InvestigateRequest,
+    response: Response,
+) -> AIInvestigationReport:
+    """Run the bounded read-only 4-node AI investigator and persist via Control Layer."""
+    settings = get_settings()
+    async with get_rw_session() as session:
+        report, meta = await investigate_and_persist(
+            session,
+            incident_id=incident_id,
+            pass_type=req.pass_type,
+            settings=settings,
+            force_deterministic=req.force_deterministic,
+        )
+    response.headers["X-CareOps-DB-Role"] = str(meta["db_role"])
+    response.headers["X-CareOps-Prompt-Tokens"] = str(meta["prompt_tokens_est"])
+    response.headers["X-CareOps-Provider"] = str(meta["provider_used"])
+    response.headers["X-CareOps-Grounding-Retries"] = str(meta["retries_used"])
+    return report
 

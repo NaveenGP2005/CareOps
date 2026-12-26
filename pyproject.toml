@@ -20,9 +20,16 @@ dependencies = [
     "aiomqtt>=2.3,<3",
     "httpx>=0.27,<1",
     "structlog>=24.4,<25",
+    "langgraph>=0.2,<2",
 ]
 
 [project.optional-dependencies]
+ml = [
+    "numpy>=1.26,<3",
+    "scipy>=1.13,<2",
+    "scikit-learn>=1.5,<2",
+    "pillow>=10.4,<12",
+]
 dev = [
     "ruff>=0.7,<1",
     "pytest>=8.3,<9",
@@ -38,7 +45,7 @@ line-length = 100
 src = [".", "packages/careops_schemas/src"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["apps", "careops_schemas", "simulation"]
+known-first-party = ["apps", "careops_schemas", "datasets", "ml", "simulation"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N", "SIM"]

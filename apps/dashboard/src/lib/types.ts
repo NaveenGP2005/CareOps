@@ -117,6 +117,33 @@ export interface IncidentDetail {
   data_origin: string;
 }
 
+export interface AIHypothesis {
+  cause: string;
+  confidence: number;
+  supporting_evidence_ids: string[];
+  reasoning: string;
+}
+
+export interface ProposedRemediation {
+  action_type: string;
+  steps: string[];
+  spare_parts_skus: string[];
+}
+
+export interface AIInvestigationReport {
+  incident_id: string;
+  pass_type: "INITIAL" | "POST_INSPECTION";
+  investigation_mode: "LLM_LANGGRAPH" | "DETERMINISTIC_FALLBACK";
+  hypotheses: AIHypothesis[];
+  uncertainty_statement: string;
+  recommended_next_step:
+    | "RECOMMEND_ROVER_INSPECTION"
+    | "REQUEST_HUMAN_APPROVAL"
+    | "FLAG_SENSOR_DRIFT";
+  proposed_remediation: ProposedRemediation;
+  briefing_summary: string;
+}
+
 export interface LiveWsMessage {
   type: string;
   data_origin: string;

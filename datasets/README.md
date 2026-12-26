@@ -14,6 +14,18 @@ Raw and processed dataset files are **git-ignored** (`raw/` and `processed/`). O
 | **BDG2** (optional) | CC BY 4.0 | Diurnal load calibration |
 | **BattLeDIM** (optional) | CC BY | Post-MVP Scenario 3 hydraulic leak reference |
 
+## On-Demand Download & SHA-256 Manifest
+Datasets are **never** downloaded automatically during Docker builds, CI, or `pytest`. Use `datasets/fetch_datasets.py`:
+
+```bash
+python datasets/fetch_datasets.py --dataset mimii --dry-run
+python datasets/fetch_datasets.py --dataset mimii --output-dir datasets/raw
+# For manually downloaded archives:
+python datasets/fetch_datasets.py --dataset hust --output-dir datasets/raw --register-only
+```
+
+Every registered download writes SHA-256 checksums and `data_origin: "PUBLIC_BENCHMARK"` into git-ignored `datasets/raw/manifest.json`. Disallowed datasets (`ai4i`, `cwru`, `paderborn`) are explicitly rejected by the script.
+
 ## Rejected Datasets
 - UCI AI4I 2020 (synthetic CNC tool wear — domain mismatch)
 - CWRU (unlicensed)

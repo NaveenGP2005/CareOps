@@ -1,4 +1,9 @@
-import type { AssetItem, IncidentDetail, TelemetryPoint } from "./types";
+import type {
+  AIInvestigationReport,
+  AssetItem,
+  IncidentDetail,
+  TelemetryPoint,
+} from "./types";
 
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://localhost:8000";
@@ -93,5 +98,18 @@ export async function injectFault(payload: {
 
 export async function resetFaults(): Promise<Record<string, unknown>> {
   return fetchJson("/api/v1/dev/faults/reset", { method: "POST" });
+}
+
+export async function runInvestigation(
+  incidentId: string,
+  payload: {
+    pass_type: "INITIAL" | "POST_INSPECTION";
+    force_deterministic?: boolean;
+  }
+): Promise<AIInvestigationReport> {
+  return fetchJson(`/api/v1/incidents/${encodeURIComponent(incidentId)}/investigate`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 

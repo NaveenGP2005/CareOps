@@ -1,8 +1,14 @@
 "use client";
 
-import { completeWorkOrder, decideApproval, getPostmortem } from "@/lib/api";
-import type { IncidentDetail } from "@/lib/types";
-import { Check, FileText, ShieldAlert, Wrench, X } from "lucide-react";
+import { AIBriefingCard } from "@/components/AIBriefingCard";
+import {
+  completeWorkOrder,
+  decideApproval,
+  getPostmortem,
+  runInvestigation,
+} from "@/lib/api";
+import type { AIInvestigationReport, IncidentDetail } from "@/lib/types";
+import { BrainCircuit, Check, FileText, ShieldAlert, Wrench, X } from "lucide-react";
 import { useState } from "react";
 
 const USERS = [
@@ -66,6 +72,27 @@ export function IncidentsPanel({
       setPostmortemMd({ title: res.incident_number, md: res.markdown });
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to load postmortem for ${incNum}`);
+    }
+  }
+
+  async function handleInvestigate(
+    incId: string,
+    incNum: string,
+    passType: "INITIAL" | "POST_INSPECTION"
+  ) {
+    setBusyId(`inv-${incId}`);
+    setError(null);
+    setFeedback(null);
+    try {
+      const report = await runInvestigation(incId, { pass_type: passType });
+      setFeedback(
+        `${incNum}: Investigation complete (${report.investigation_mode} -> ${report.recommended_next_step})`
+      );
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Investigation failed for ${incNum}`);
+    } finally {
+      setBusyId(null);
     }
   }
 
@@ -160,6 +187,31 @@ export function IncidentsPanel({
 
                 {typeof inc.ai_summary?.briefing_summary === "string" && (
                   <p className="mt-2 text-slate-300">{inc.ai_summary.briefing_summary}</p>
+                )}
+
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <button
+                    disabled={busyId === `inv-${inc.id}`}
+                    onClick={() => void handleInvestigate(inc.id, inc.incident_number, "INITIAL")}
+                    className="flex items-center gap-1 rounded border border-indigo-700/60 bg-indigo-950/60 px-2 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-900/60 disabled:opacity-50"
+                  >
+                    <BrainCircuit className="h-3.5 w-3.5" /> Run Investigation
+                  </button>
+                  <button
+                    disabled={busyId === `inv-${inc.id}`}
+                    onClick={() =>
+                      void handleInvestigate(inc.id, inc.incident_number, "POST_INSPECTION")
+                    }
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    Pass 2 (Post-Inspection)
+                  </button>
+                </div>
+
+                {Boolean(inc.ai_summary?.ai_report) && (
+                  <AIBriefingCard
+                    report={inc.ai_summary.ai_report as unknown as AIInvestigationReport}
+                  />
                 )}
 
                 {/* Correlated Evidence */}

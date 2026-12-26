@@ -11,6 +11,7 @@ RUN addgroup --system careops && adduser --system --ingroup careops careops
 COPY packages/careops_schemas ./packages/careops_schemas
 COPY pyproject.toml README.md ./
 COPY apps ./apps
+COPY simulation/knowledge_base ./simulation/knowledge_base
 
 RUN pip install --upgrade pip \
     && pip install ./packages/careops_schemas .

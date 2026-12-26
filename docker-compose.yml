@@ -1,5 +1,5 @@
-# CareOps Docker Compose Stack (Milestone 2 — `core` profile)
-# Memory caps: db 512 + mqtt 128 + core-api 160 + ingestion 128 + simulator 96 + dashboard 256.
+# CareOps Docker Compose Stack (Milestone 4 — `core` profile)
+# Memory caps: db 512 + mqtt 128 + core-api 224 + ingestion 128 + notifier 128 + sim 96 + ui 256.
 # Future profiles (added in later phases):
 #   - `robotics` : ROS 2 Jazzy + Nav2 inspection rover (`nav2_loopback_sim` / Gazebo) — Phase 5
 #   - `obs`      : Prometheus + Grafana SRE stack — Phase 6
@@ -100,7 +100,12 @@ services:
       MQTT_PASS: ${MQTT_PASS:?Set MQTT_PASS in .env}
       SIMULATOR_BASE_URL: http://careops-simulator:8010
       CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000,http://localhost:${DASHBOARD_HOST_PORT:-3000},http://127.0.0.1:${DASHBOARD_HOST_PORT:-3000}
-      AI_MODE: "OFF"
+      AI_MODE: ${AI_MODE:-OFF}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:2b}
       TELEGRAM_ENABLED: "false"
       VOICE_ENABLED: "false"
     ports:
@@ -108,7 +113,7 @@ services:
     networks:
       - careops_backend
       - careops_iot
-    mem_limit: 160m
+    mem_limit: 224m
     healthcheck:
       test:
         [

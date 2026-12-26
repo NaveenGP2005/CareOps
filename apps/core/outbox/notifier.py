@@ -5,7 +5,11 @@ import contextlib
 import logging
 import signal
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.core.config import get_settings
 from apps.core.db.models import OutboxEvent
@@ -17,6 +21,11 @@ logger = logging.getLogger("careops.notifier")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 HEARTBEAT_FILE = Path("/tmp/notifier_healthy")
+STANDBY_EVENT_TYPES: tuple[str, ...] = (
+    "APPROVAL_REQUESTED",
+    "APPROVAL_ESCALATED",
+    "INCIDENT_CLOSED_POSTMORTEM",
+)
 
 
 def _touch_heartbeat() -> None:
@@ -25,12 +34,36 @@ def _touch_heartbeat() -> None:
 
 
 async def _standby_handler(event: OutboxEvent) -> None:
-    """When TELEGRAM_ENABLED=false, log outbox event locally without marking it failed."""
+    """When TELEGRAM_ENABLED=false, log outbox event locally and mark it handled."""
     logger.info(
         "Outbox standby (TELEGRAM_ENABLED=false): event_type=%s id=%s",
         event.event_type,
         event.id,
     )
+
+
+async def drain_standby_outbox(session: AsyncSession, *, batch_size: int = 20) -> int:
+    """Mark non-test standby notification rows `SENT` to prevent unbounded PENDING backlog."""
+    now = datetime.now(UTC)
+    events = (
+        await session.scalars(
+            select(OutboxEvent)
+            .where(
+                OutboxEvent.status == "PENDING",
+                OutboxEvent.event_type.in_(STANDBY_EVENT_TYPES),
+                OutboxEvent.next_retry_at <= now,
+            )
+            .order_by(OutboxEvent.created_at.asc())
+            .limit(batch_size)
+            .with_for_update(skip_locked=True)
+        )
+    ).all()
+    for ev in events:
+        await _standby_handler(ev)
+        ev.status = "SENT"
+    if events:
+        await session.commit()
+    return len(events)
 
 
 async def run_notifier() -> None:
@@ -75,9 +108,12 @@ async def run_notifier() -> None:
                         finally:
                             await tg.aclose()
                     else:
-                        # Keep APPROVAL_REQUESTED rows PENDING in local standby so the Dashboard
-                        # can still read `demo_token` from outbox_events, while still sweeping TTL.
-                        pass
+                        # Drain only known notification rows to SENT so standby mode does not
+                        # accumulate an unbounded PENDING backlog while keeping demo_token readable
+                        # in payload_jsonb and leaving TEST_* rows untouched.
+                        drained = await drain_standby_outbox(session)
+                        if drained:
+                            logger.info("Standby-drained %d outbox event(s)", drained)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

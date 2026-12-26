@@ -152,7 +152,8 @@ async def test_seed_data_counts_and_overdue_history(rw_engine: AsyncEngine) -> N
         wos = (
             await session.scalars(
                 select(MaintenanceAssignmentRow).where(
-                    MaintenanceAssignmentRow.asset_id == pump1_id
+                    MaintenanceAssignmentRow.asset_id == pump1_id,
+                    MaintenanceAssignmentRow.work_order_code.like("WO-HIST-%"),
                 )
             )
         ).all()
