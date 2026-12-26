@@ -1,0 +1,41 @@
+{{- if .Values.ingress.enabled }}
+# Uses Traefik Ingress controller (k3s default). Do NOT use deprecated Ingress NGINX.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: careops-ingress
+  labels:
+    {{- include "careops.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - host: {{ .Values.ingress.host }}
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: careops-core-api
+                port:
+                  number: 8000
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: careops-core-api
+                port:
+                  number: 8000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: careops-dashboard
+                port:
+                  number: 3000
+{{- end }}
+

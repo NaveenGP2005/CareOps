@@ -1,0 +1,57 @@
+{{- if .Values.networkPolicy.enabled }}
+# Strictly isolates IoT workloads (simulator, rover) from PostgreSQL 17 (port 5432).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: careops-db-allow-control-only
+  labels:
+    {{- include "careops.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: careops-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              tier: control
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: careops-iot-deny-db-egress
+  labels:
+    {{- include "careops.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      tier: iot
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: careops-mqtt
+      ports:
+        - protocol: TCP
+          port: 1883
+    - to:
+        - podSelector:
+            matchLabels:
+              app: careops-simulator
+      ports:
+        - protocol: TCP
+          port: 8010
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}
+

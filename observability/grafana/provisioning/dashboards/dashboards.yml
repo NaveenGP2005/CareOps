@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: CareOps Dashboards
+    orgId: 1
+    folder: CareOps
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana/provisioning/dashboards
+

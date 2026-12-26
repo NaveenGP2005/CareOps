@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: careops-config
+  labels:
+    {{- include "careops.labels" . | nindent 4 }}
+data:
+  CAREOPS_ENV: {{ .Values.global.env | quote }}
+  AI_MODE: {{ .Values.global.aiMode | quote }}
+  TELEGRAM_ENABLED: {{ .Values.global.telegramEnabled | quote }}
+  VOICE_ENABLED: {{ .Values.global.voiceEnabled | quote }}
+  ROBOT_SIM_MODE: {{ .Values.global.robotSimMode | quote }}
+  SIM_SEED: {{ .Values.simulator.seed | quote }}
+  SIM_TICK_SECONDS: {{ .Values.simulator.tickSeconds | quote }}
+  MQTT_HOST: "careops-mqtt"
+  MQTT_PORT: "1883"
+  SIMULATOR_BASE_URL: "http://careops-simulator:8010"
+

@@ -21,7 +21,12 @@ from apps.core.api.telegram import router as telegram_router
 from apps.core.api.telemetry import router as telemetry_router
 from apps.core.api.ws import router as ws_router
 from apps.core.config import Settings, get_settings
-from apps.core.db.session import dispose_engines, get_rw_engine
+from apps.core.db.session import dispose_engines, get_rw_engine, get_rw_session
+from apps.core.observability import (
+    configure_observability,
+    render_metrics_from_db,
+    trace_context_middleware,
+)
 from careops_schemas import DataOrigin
 
 
@@ -60,13 +65,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     """Construct the CareOps Core FastAPI application."""
     settings = get_settings()
+    configure_observability()
     app = FastAPI(
         title="CareOps Core API",
-        version="0.2.0",
-        description="Deterministic Hospital Infrastructure SRE Control Plane (Milestone 2).",
+        version="1.0.0",
+        description="Deterministic Hospital Infrastructure SRE Control Plane (M6 Release).",
         lifespan=lifespan,
     )
 
+    app.middleware("http")(trace_context_middleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
@@ -128,6 +135,12 @@ def create_app() -> FastAPI:
             "checks": checks,
             "data_origin": DataOrigin.SYNTHETIC_TWIN,
         }
+
+    @app.get("/metrics", tags=["observability"])
+    async def prometheus_metrics() -> Response:
+        async with get_rw_session() as session:
+            body, content_type = await render_metrics_from_db(session)
+        return Response(content=body, media_type=content_type)
 
     return app
 

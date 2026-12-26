@@ -12,6 +12,7 @@ ACL_FILE="/tmp/acl.conf"
 : "${MQTT_ROVER_PASS:?MQTT_ROVER_PASS must be set}"
 
 umask 077
+rm -f "$PASSWD_FILE" "$ACL_FILE"
 mosquitto_passwd -c -b "$PASSWD_FILE" "$MQTT_USER" "$MQTT_PASS" >/dev/null
 mosquitto_passwd -b "$PASSWD_FILE" "$MQTT_SIM_USER" "$MQTT_SIM_PASS" >/dev/null
 mosquitto_passwd -b "$PASSWD_FILE" "$MQTT_ROVER_USER" "$MQTT_ROVER_PASS" >/dev/null

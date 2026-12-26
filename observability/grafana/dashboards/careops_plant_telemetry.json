@@ -1,0 +1,32 @@
+{
+  "uid": "careops-plant-telemetry",
+  "title": "CareOps — Plant Telemetry & AI Operations",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "barchart",
+      "title": "False Positives by Source",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [{"expr": "careops_false_positives_total", "legendFormat": "{{source}}", "refId": "A"}]
+    },
+    {
+      "id": 2,
+      "type": "barchart",
+      "title": "AI Investigations by Mode & Outcome",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [{"expr": "careops_ai_investigations_total", "legendFormat": "{{mode}} {{outcome}}", "refId": "A"}]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "MTTD (p95 Seconds)",
+      "gridPos": {"x": 0, "y": 8, "w": 24, "h": 7},
+      "targets": [{"expr": "histogram_quantile(0.95, sum(rate(careops_mttd_seconds_bucket[15m])) by (le))", "legendFormat": "p95 MTTD", "refId": "A"}]
+    }
+  ]
+}
+

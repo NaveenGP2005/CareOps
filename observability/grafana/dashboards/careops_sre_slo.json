@@ -1,0 +1,71 @@
+{
+  "uid": "careops-sre-slo",
+  "title": "CareOps — SRE SLIs & SLO Error Budget",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "gauge",
+      "title": "SLO Error Budget Remaining",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "careops_slo_error_budget_remaining_ratio", "refId": "A"}],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "percentunit"}}
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Core API Scrape Up",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "up{job=\"careops-core-api\"}", "refId": "A"}]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "AI Grounding Rejections",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "careops_ai_grounding_rejections_total", "refId": "A"}]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Incidents Total",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 6},
+      "targets": [{"expr": "sum(careops_incidents_total)", "refId": "A"}]
+    },
+    {
+      "id": 5,
+      "type": "barchart",
+      "title": "Incidents by Severity & State",
+      "gridPos": {"x": 0, "y": 6, "w": 12, "h": 8},
+      "targets": [{"expr": "careops_incidents_total", "legendFormat": "{{severity}} {{final_state}}", "refId": "A"}]
+    },
+    {
+      "id": 6,
+      "type": "barchart",
+      "title": "ROVER-01 Task Outcomes",
+      "gridPos": {"x": 12, "y": 6, "w": 12, "h": 8},
+      "targets": [{"expr": "careops_rover_tasks_total", "legendFormat": "{{outcome}}", "refId": "A"}]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "MTTA & MTTM (Avg Seconds)",
+      "gridPos": {"x": 0, "y": 14, "w": 12, "h": 7},
+      "targets": [
+        {"expr": "careops_mtta_seconds_sum / clamp_min(careops_mtta_seconds_count, 1)", "legendFormat": "MTTA avg (s)", "refId": "A"},
+        {"expr": "careops_mttm_seconds_sum / clamp_min(careops_mttm_seconds_count, 1)", "legendFormat": "MTTM avg (s)", "refId": "B"}
+      ]
+    },
+    {
+      "id": 8,
+      "type": "barchart",
+      "title": "Recovery Gate Outcomes",
+      "gridPos": {"x": 12, "y": 14, "w": 12, "h": 7},
+      "targets": [{"expr": "careops_recovery_verifications_total", "legendFormat": "{{outcome}}", "refId": "A"}]
+    }
+  ]
+}
+

@@ -1,0 +1,21 @@
+# Lean single-node local k3s/kind override (INR 0 budget)
+global:
+  env: local
+  aiMode: "OFF"
+  robotSimMode: "LOOPBACK_2D"
+
+postgres:
+  storageSize: 2Gi
+
+coreApi:
+  hpa:
+    enabled: false
+
+rover:
+  enabled: false
+
+ingress:
+  enabled: true
+  className: traefik
+  host: careops.localhost
+

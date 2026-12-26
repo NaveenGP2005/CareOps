@@ -1,0 +1,7 @@
+apiVersion: v2
+name: careops
+description: Autonomous Hospital Infrastructure Reliability & Inspection Platform (local k3s/kind & optional cloud)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+

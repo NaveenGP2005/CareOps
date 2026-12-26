@@ -1,0 +1,40 @@
+groups:
+  - name: careops_sre_slos
+    interval: 15s
+    rules:
+      - alert: CareOpsCoreApiDown
+        expr: up{job="careops-core-api"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "CareOps Core API scrape target is down"
+          description: "Prometheus cannot scrape careops-core-api:8000/metrics for 30s."
+
+      - alert: CareOpsErrorBudgetBurnHigh
+        expr: careops_slo_error_budget_remaining_ratio < 0.85
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CareOps SLO error budget below 85%"
+          description: "Remaining SLO error budget ratio dropped to {{ $value }}."
+
+      - alert: CareOpsMTTDBreach
+        expr: histogram_quantile(0.95, sum(rate(careops_mttd_seconds_bucket[15m])) by (le)) > 60
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CareOps p95 MTTD exceeds 60s target"
+          description: "p95 detection latency is {{ $value }}s."
+
+      - alert: CareOpsRoverAbortsElevated
+        expr: sum(careops_rover_tasks_total{outcome=~"ABORTED_.*|ESTOP"}) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated ROVER-01 task aborts or E-Stops"
+          description: "ROVER-01 accumulated {{ $value }} aborted/halted missions."
+

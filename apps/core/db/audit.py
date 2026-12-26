@@ -53,8 +53,12 @@ async def append_audit_event(
     occurred_at: datetime | None = None,
 ) -> AuditEvent:
     """Append a hash-chained row to `audit_events` within the caller's transaction."""
-    details = details_jsonb if details_jsonb is not None else {}
+    details = dict(details_jsonb) if details_jsonb is not None else {}
     timestamp = (occurred_at or datetime.now(UTC)).astimezone(UTC)
+    from apps.core.observability import get_active_trace_context
+
+    for k, v in get_active_trace_context().items():
+        details.setdefault(k, v)
 
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"),
