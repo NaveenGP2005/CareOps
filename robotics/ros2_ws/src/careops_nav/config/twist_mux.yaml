@@ -1,0 +1,19 @@
+# CareOps twist_mux priority rules: /e_stop lock strictly overrides /cmd_vel_nav.
+twist_mux:
+  ros__parameters:
+    use_stamped: false
+    topics:
+      estop:
+        topic: cmd_vel_estop
+        timeout: 0.5
+        priority: 100
+      navigation:
+        topic: cmd_vel_nav
+        timeout: 0.5
+        priority: 10
+    locks:
+      e_stop_lock:
+        topic: e_stop_active
+        timeout: 0.0
+        priority: 100
+

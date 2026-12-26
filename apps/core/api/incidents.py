@@ -17,6 +17,7 @@ from apps.core.db.models import (
     Asset,
     Incident,
     IncidentEvidence,
+    InspectionReportRow,
     InventoryItem,
     MaintenanceAssignmentRow,
     OutboxEvent,
@@ -74,6 +75,13 @@ async def _serialize_incident_detail(
             select(MaintenanceAssignmentRow)
             .where(MaintenanceAssignmentRow.incident_id == incident.id)
             .order_by(MaintenanceAssignmentRow.started_at.desc())
+        )
+    ).all()
+    insp_rows = (
+        await session.scalars(
+            select(InspectionReportRow)
+            .where(InspectionReportRow.incident_id == incident.id)
+            .order_by(InspectionReportRow.captured_at.desc())
         )
     ).all()
     approval = await session.scalar(
@@ -170,6 +178,21 @@ async def _serialize_incident_detail(
             for wo in wo_rows
         ],
         "pending_approval": pending_approval,
+        "inspection_reports": [
+            {
+                "id": str(ir.id),
+                "robot_task_id": str(ir.robot_task_id),
+                "data_origin": ir.data_origin,
+                "pose_error_m": ir.pose_error_m,
+                "thermal_max_c": ir.thermal_max_c,
+                "thermal_delta_c": ir.thermal_delta_c,
+                "acoustic_score": ir.acoustic_score,
+                "leak_detected": ir.leak_detected,
+                "artifacts": ir.artifact_uris_jsonb,
+                "captured_at": ir.captured_at.isoformat(),
+            }
+            for ir in insp_rows
+        ],
         "inventory": inventory_items,
         "data_origin": DataOrigin.SYNTHETIC_TWIN.value,
     }

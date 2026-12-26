@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from apps.core.db.models import (
     Asset,
     Incident,
+    RobotFleet,
     Sensor,
     SensorReadingRow,
 )
@@ -68,11 +69,28 @@ async def _build_live_snapshot() -> dict[str, Any]:
             }
             for inc in inc_rows
         ]
+        robot_rows = (
+            await session.scalars(select(RobotFleet).order_by(RobotFleet.robot_code))
+        ).all()
+        robots = [
+            {
+                "robot_code": r.robot_code,
+                "status": r.status,
+                "battery_pct": r.battery_pct,
+                "pose": r.pose_jsonb,
+                "e_stop_active": r.e_stop_active,
+                "last_heartbeat_at": (
+                    r.last_heartbeat_at.isoformat() if r.last_heartbeat_at else None
+                ),
+            }
+            for r in robot_rows
+        ]
         return {
             "type": "snapshot",
             "data_origin": DataOrigin.SYNTHETIC_TWIN.value,
             "assets": assets,
             "incidents": incidents,
+            "robots": robots,
         }
 
 
@@ -83,7 +101,7 @@ async def websocket_live(websocket: WebSocket) -> None:
         while True:
             payload = await _build_live_snapshot()
             await websocket.send_json(payload)
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.0)
     except WebSocketDisconnect:
         return
     except Exception:

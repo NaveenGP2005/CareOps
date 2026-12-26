@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 import signal
 import time
@@ -12,11 +13,19 @@ import aiomqtt
 from apps.core.config import get_settings
 from apps.core.db.session import dispose_engines, get_rw_session_factory
 from apps.core.ingestion.service import TelemetryIngestionService
+from apps.core.robot_orchestrator.service import (
+    handle_inspection_report,
+    handle_robot_status,
+    handle_robot_telemetry,
+)
 
 logger = logging.getLogger("careops.ingestion.worker")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 TELEMETRY_SUBSCRIPTION = "careops/v1/+/+/+/telemetry"
+ROBOT_TELEMETRY_SUB = "careops/v1/+/robots/+/telemetry"
+ROBOT_REPORTS_SUB = "careops/v1/+/robots/+/reports"
+ROBOT_STATUS_SUB = "careops/v1/+/robots/+/status"
 HEARTBEAT_FILE = Path("/tmp/ingestion_healthy")
 
 
@@ -62,18 +71,38 @@ async def run_worker() -> None:
                     protocol=aiomqtt.ProtocolVersion.V5,
                 ) as client:
                     await client.subscribe(TELEMETRY_SUBSCRIPTION, qos=1)
+                    await client.subscribe(ROBOT_TELEMETRY_SUB, qos=1)
+                    await client.subscribe(ROBOT_REPORTS_SUB, qos=1)
+                    await client.subscribe(ROBOT_STATUS_SUB, qos=1)
                     connected.set()
                     _touch_heartbeat()
                     backoff_sec = 1.0
                     logger.info(
-                        "Ingestion worker subscribed to %s on %s:%s (QoS 1)",
-                        TELEMETRY_SUBSCRIPTION,
+                        "Ingestion worker subscribed to plant + robot topics on %s:%s (QoS 1)",
                         settings.MQTT_HOST,
                         settings.MQTT_PORT,
                     )
                     async for message in client.messages:
                         if stop_event.is_set():
                             break
+                        topic_str = str(message.topic)
+                        if "/robots/" in topic_str:
+                            try:
+                                raw_obj = json.loads(message.payload.decode("utf-8"))
+                            except Exception as exc:
+                                logger.warning("Malformed robot MQTT on %s: %s", topic_str, exc)
+                                continue
+                            async with get_rw_session_factory()() as r_session:
+                                if topic_str.endswith("/telemetry"):
+                                    await handle_robot_telemetry(r_session, raw_obj)
+                                    await r_session.commit()
+                                elif topic_str.endswith("/status"):
+                                    await handle_robot_status(r_session, raw_obj, settings)
+                                    await r_session.commit()
+                                elif topic_str.endswith("/reports"):
+                                    await handle_inspection_report(r_session, raw_obj, settings)
+                            _touch_heartbeat()
+                            continue
                         res = await service.ingest_raw_payload(message.payload, source="mqtt")
                         _touch_heartbeat()
                         if res.dead_lettered:

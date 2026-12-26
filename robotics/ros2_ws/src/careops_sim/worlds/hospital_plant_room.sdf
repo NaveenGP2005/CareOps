@@ -1,0 +1,88 @@
+<?xml version="1.0"?>
+<!-- CareOps Hospital Mechanical Plant Room (Gazebo Harmonic SDF 1.9 — optional 3D mode) -->
+<sdf version="1.9">
+  <world name="hospital_plant_room">
+    <gravity>0 0 -9.81</gravity>
+    <light type="directional" name="ceiling_light">
+      <cast_shadows>true</cast_shadows>
+      <pose>12 7 10 0 0 0</pose>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <direction>-0.1 -0.1 -1</direction>
+    </light>
+
+    <model name="floor">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>24 14</size></plane></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><plane><normal>0 0 1</normal><size>24 14</size></plane></geometry>
+          <material><ambient>0.75 0.77 0.80 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ROOM_MECH_A equipment matching seed.py coordinates -->
+    <model name="chw_pump_01">
+      <static>true</static>
+      <pose>4.2 1.0 0.5 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><box><size>1.0 0.8 1.0</size></box></geometry></collision>
+        <visual name="v">
+          <geometry><box><size>1.0 0.8 1.0</size></box></geometry>
+          <material><ambient>0.15 0.45 0.70 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="chw_pump_02">
+      <static>true</static>
+      <pose>6.4 1.0 0.5 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><box><size>1.0 0.8 1.0</size></box></geometry></collision>
+        <visual name="v">
+          <geometry><box><size>1.0 0.8 1.0</size></box></geometry>
+          <material><ambient>0.20 0.55 0.65 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="chiller_01">
+      <static>true</static>
+      <pose>10.65 4.8 1.1 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><box><size>1.5 2.0 2.2</size></box></geometry></collision>
+        <visual name="v">
+          <geometry><box><size>1.5 2.0 2.2</size></box></geometry>
+          <material><ambient>0.30 0.35 0.40 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Charging dock marker at (0.5, 0.5) -->
+    <model name="charging_dock">
+      <static>true</static>
+      <pose>0.5 0.5 0.05 0 0 0</pose>
+      <link name="link">
+        <visual name="v">
+          <geometry><box><size>0.6 0.6 0.1</size></box></geometry>
+          <material><ambient>0.05 0.75 0.40 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Dynamic tool cart obstacle (placed clear of corridor by default; movable for tests) -->
+    <model name="dynamic_tool_cart">
+      <pose>2.4 4.2 0.4 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><box><size>0.6 0.45 0.8</size></box></geometry></collision>
+        <visual name="v">
+          <geometry><box><size>0.6 0.45 0.8</size></box></geometry>
+          <material><ambient>0.85 0.35 0.10 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>
+

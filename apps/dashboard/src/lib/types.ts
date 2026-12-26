@@ -94,6 +94,33 @@ export interface InventoryItemSummary {
   qty_reserved: number;
 }
 
+export interface InspectionReportItem {
+  id: string;
+  robot_task_id: string;
+  data_origin: string;
+  pose_error_m: number;
+  thermal_max_c: number;
+  thermal_delta_c: number;
+  acoustic_score: number;
+  leak_detected: boolean;
+  artifacts: {
+    thermal_image_uri?: string | null;
+    rgb_image_uri?: string | null;
+    audio_clip_uri?: string | null;
+  };
+  captured_at: string;
+}
+
+export interface RobotItem {
+  id?: string;
+  robot_code: string;
+  status: string;
+  battery_pct: number;
+  pose: { x: number; y: number; yaw: number; frame_id: string } | null;
+  e_stop_active: boolean;
+  last_heartbeat_at: string | null;
+}
+
 export interface IncidentDetail {
   id: string;
   incident_number: string;
@@ -113,6 +140,7 @@ export interface IncidentDetail {
   evidence: IncidentEvidenceItem[];
   work_orders: WorkOrderItem[];
   pending_approval: PendingApproval | null;
+  inspection_reports?: InspectionReportItem[];
   inventory: InventoryItemSummary[];
   data_origin: string;
 }
@@ -163,5 +191,6 @@ export interface LiveWsMessage {
     version: number;
     recovery: RecoveryStatus | null;
   }>;
+  robots?: RobotItem[];
 }
 

@@ -25,6 +25,7 @@ from apps.core.db.models import (
 )
 from apps.core.incidents.state_machine import transition_incident
 from apps.core.policy.engine import build_deterministic_triage, mint_approval_token
+from apps.core.robot_orchestrator.service import try_dispatch_for_incident
 from careops_schemas import (
     DataOrigin,
     IncidentState,
@@ -63,6 +64,24 @@ async def advance_incident_zero_ai(
         details={"mode": "AI_MODE=OFF", "rule_ids": rule_ids},
         extra_updates={"ai_summary_jsonb": triage},
     )
+    # Dual-profile closed-loop: when ROVER-01 is online (robotics profile active) AND the
+    # incident matches inspection-worthy mechanical/thermal rules, dispatch rover first.
+    # Otherwise (core-only profile), fall seamlessly through to AWAITING_APPROVAL.
+    rules_upper = " ".join(rule_ids).upper()
+    wants_rover = asset_code.startswith("CHW-PUMP") and (
+        "THERMAL" in rules_upper or "VIB" in rules_upper or "ISO" in rules_upper
+    )
+    if wants_rover:
+        asset = await session.get(Asset, incident.asset_id)
+        if asset is not None:
+            task = await try_dispatch_for_incident(
+                session,
+                incident=incident,
+                asset=asset,
+                settings=settings,
+            )
+            if task is not None:
+                return incident
     incident = await transition_incident(
         session,
         incident_id=incident.id,

@@ -2,6 +2,7 @@
 
 import { AIBriefingCard } from "@/components/AIBriefingCard";
 import {
+  API_BASE,
   completeWorkOrder,
   decideApproval,
   getPostmortem,
@@ -212,6 +213,47 @@ export function IncidentsPanel({
                   <AIBriefingCard
                     report={inc.ai_summary.ai_report as unknown as AIInvestigationReport}
                   />
+                )}
+
+                {/* Rover Inspection Evidence */}
+                {inc.inspection_reports && inc.inspection_reports.length > 0 && (
+                  <div className="mt-3 rounded-lg border border-teal-800/50 bg-teal-950/20 p-2.5 text-[11px]">
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-teal-200">
+                        ROVER-01 Inspection Evidence
+                      </span>
+                      <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-teal-300">
+                        {inc.inspection_reports[0].data_origin}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 font-mono text-[10px] text-slate-200 sm:grid-cols-4">
+                      <span>IR Max: {inc.inspection_reports[0].thermal_max_c.toFixed(1)}°C</span>
+                      <span>Delta: {inc.inspection_reports[0].thermal_delta_c.toFixed(1)}°C</span>
+                      <span>Acoustic: {inc.inspection_reports[0].acoustic_score.toFixed(2)}</span>
+                      <span>Pose Err: {inc.inspection_reports[0].pose_error_m.toFixed(2)} m</span>
+                    </div>
+                    {(inc.inspection_reports[0].artifacts?.thermal_image_uri ||
+                      inc.inspection_reports[0].artifacts?.rgb_image_uri) && (
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {inc.inspection_reports[0].artifacts?.thermal_image_uri && (
+                          /* eslint-disable-next-line @next/next/no-img-element */
+                          <img
+                            src={`${API_BASE}${inc.inspection_reports[0].artifacts.thermal_image_uri}`}
+                            alt="Thermal IR snapshot"
+                            className="h-24 w-36 rounded border border-slate-700 object-cover"
+                          />
+                        )}
+                        {inc.inspection_reports[0].artifacts?.rgb_image_uri && (
+                          /* eslint-disable-next-line @next/next/no-img-element */
+                          <img
+                            src={`${API_BASE}${inc.inspection_reports[0].artifacts.rgb_image_uri}`}
+                            alt="RGB snapshot"
+                            className="h-24 w-36 rounded border border-slate-700 object-cover"
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 {/* Correlated Evidence */}

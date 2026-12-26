@@ -18,8 +18,10 @@ from apps.core.db.models import (
     Asset,
     Incident,
     IncidentEvidence,
+    InspectionReportRow,
     InventoryItem,
     MaintenanceAssignmentRow,
+    RobotTaskRow,
     Sensor,
     SensorReadingRow,
 )
@@ -69,6 +71,10 @@ async def _cleanup_pump_incidents(db_engine: AsyncEngine) -> None:
             await session.scalars(select(Incident.id).where(Incident.asset_id == pump_id))
         ).all()
         if inc_ids:
+            await session.execute(
+                delete(InspectionReportRow).where(InspectionReportRow.incident_id.in_(inc_ids))
+            )
+            await session.execute(delete(RobotTaskRow).where(RobotTaskRow.incident_id.in_(inc_ids)))
             await session.execute(
                 delete(MaintenanceAssignmentRow).where(
                     MaintenanceAssignmentRow.incident_id.in_(inc_ids)
@@ -166,12 +172,19 @@ async def test_m2_zero_ai_full_closed_loop(db_engine: AsyncEngine) -> None:
         ingest = await client.post(f"{API_BASE}/api/v1/telemetry/readings", json=batch)
         assert ingest.status_code == 202
 
-        # Locate the single open incident.
-        inc_list = (
-            await client.get(f"{API_BASE}/api/v1/incidents?asset_code=CHW-PUMP-01")
-        ).json()["incidents"]
-        assert len(inc_list) == 1
-        inc = inc_list[0]
+        # Locate the single open incident (wait briefly if ROVER-01 is inspecting under robotics).
+        deadline = time.monotonic() + 35.0
+        inc = None
+        while time.monotonic() < deadline:
+            inc_list = (
+                await client.get(f"{API_BASE}/api/v1/incidents?asset_code=CHW-PUMP-01")
+            ).json()["incidents"]
+            assert len(inc_list) == 1
+            inc = inc_list[0]
+            if inc["state"] == IncidentState.AWAITING_APPROVAL.value:
+                break
+            await asyncio.sleep(1.0)
+        assert inc is not None
         inc_id = inc["id"]
         assert inc["state"] == IncidentState.AWAITING_APPROVAL.value
         token = inc["pending_approval"]["demo_token"]

@@ -1,0 +1,370 @@
+"""ROS 2 Jazzy `careops_bridge` node: MQTT LWT + geofence + safety-gated loopback rover."""
+
+import json
+import math
+import os
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import paho.mqtt.client as mqtt
+
+try:
+    import rclpy
+    from geometry_msgs.msg import Twist
+    from rclpy.node import Node
+    from std_msgs.msg import Bool
+except ImportError:  # Allows pure-Python unit testing outside ROS 2 container
+    rclpy = None  # type: ignore[assignment]
+    Node = object  # type: ignore[assignment,misc]
+    Twist = None  # type: ignore[assignment]
+    Bool = None  # type: ignore[assignment]
+
+from careops_bridge.artifacts import build_inspection_report
+from careops_bridge.geofence import GeofenceAllowlist
+from careops_bridge.planner import OccupancyGridPlanner
+from careops_bridge.safety import clamp_linear_velocity, evaluate_safety
+
+HEARTBEAT_FILE = Path("/tmp/rover_healthy")
+
+
+class RoverMissionController:
+    """Pure mission engine runnable both inside ROS 2 `rclpy` node and headless pytest."""
+
+    def __init__(
+        self,
+        *,
+        hospital_id: str,
+        robot_code: str,
+        geofence: GeofenceAllowlist,
+        planner: OccupancyGridPlanner,
+        simulator_base_url: str,
+        artifact_root: Path,
+        publish_fn: Any,
+        cmd_vel_fn: Any | None = None,
+        estop_pub_fn: Any | None = None,
+    ) -> None:
+        self.hospital_id = hospital_id
+        self.robot_code = robot_code
+        self.geofence = geofence
+        self.planner = planner
+        self.simulator_base_url = simulator_base_url
+        self.artifact_root = artifact_root
+        self._publish_fn = publish_fn
+        self._cmd_vel_fn = cmd_vel_fn or (lambda _vx, _wz: None)
+        self._estop_pub_fn = estop_pub_fn or (lambda _active: None)
+
+        dock = geofence.dock
+        self.x: float = float(dock["x"])
+        self.y: float = float(dock["y"])
+        self.yaw: float = float(dock.get("yaw", 0.0))
+        self.battery_pct: float = 96.0
+        self.e_stop_active: bool = False
+        self.status: str = "DOCKED"
+        self.nav2_state: str = "IDLE"
+        self.active_task: dict[str, Any] | None = None
+        self.cancelled: bool = False
+        self.amcl_covariance: float = 0.02
+        self._lock = threading.Lock()
+
+    def _emit_cmd_vel(self, vx: float, wz: float) -> None:
+        self._cmd_vel_fn(clamp_linear_velocity(vx), wz)
+
+    def telemetry_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": "1.0",
+            "data_origin": "SIMULATED_ROBOT",
+            "hospital_id": self.hospital_id,
+            "robot_code": self.robot_code,
+            "status": self.status,
+            "battery_pct": round(self.battery_pct, 2),
+            "e_stop_active": self.e_stop_active,
+            "nav2_state": self.nav2_state,
+            "pose": {
+                "x": round(self.x, 3),
+                "y": round(self.y, 3),
+                "yaw": round(self.yaw, 3),
+                "frame_id": "map",
+            },
+            "active_task_id": self.active_task.get("robot_task_id") if self.active_task else None,
+            "recorded_at": datetime.now(UTC).isoformat(),
+        }
+
+    def publish_telemetry(self) -> None:
+        topic = f"careops/v1/{self.hospital_id}/robots/{self.robot_code}/telemetry"
+        self._publish_fn(topic, self.telemetry_payload(), qos=1, retain=False)
+
+    def publish_status(self, status_value: str) -> None:
+        topic = f"careops/v1/{self.hospital_id}/robots/{self.robot_code}/status"
+        payload = {
+            "data_origin": "SIMULATED_ROBOT",
+            "robot_code": self.robot_code,
+            "status": status_value,
+            "recorded_at": datetime.now(UTC).isoformat(),
+        }
+        self._publish_fn(topic, payload, qos=1, retain=True)
+
+    def set_estop(self, active: bool) -> None:
+        with self._lock:
+            self.e_stop_active = bool(active)
+            self._estop_pub_fn(self.e_stop_active)
+            if self.e_stop_active:
+                self._emit_cmd_vel(0.0, 0.0)
+                self.status = "E_STOP"
+                self.nav2_state = "HALTED_ESTOP"
+            elif self.active_task is None:
+                self.status = "DOCKED" if self._at_dock() else "IDLE"
+                self.nav2_state = "IDLE"
+        self.publish_telemetry()
+
+    def _at_dock(self) -> bool:
+        d = self.geofence.dock
+        return math.hypot(self.x - float(d["x"]), self.y - float(d["y"])) <= 0.25
+
+    def handle_command(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        """Handle command envelope (`INSPECT`, `CANCEL`, `E_STOP`)."""
+        ctype = str(cmd.get("command_type", "INSPECT")).upper()
+        if ctype == "E_STOP":
+            self.set_estop(bool(cmd.get("active", True)))
+            return {"accepted": True, "command_type": "E_STOP"}
+        if ctype == "CANCEL":
+            self.cancelled = True
+            self._emit_cmd_vel(0.0, 0.0)
+            return {"accepted": True, "command_type": "CANCEL"}
+
+        wp = cmd.get("waypoint") or {}
+        gx = float(wp.get("x", -999.0))
+        gy = float(wp.get("y", -999.0))
+        frame_id = str(wp.get("frame_id", "map"))
+
+        allowed, reason = self.geofence.check_waypoint(x=gx, y=gy, frame_id=frame_id)
+        if not allowed:
+            self.nav2_state = "GEOFENCE_REJECTED"
+            self.publish_status("GEOFENCE_REJECTED")
+            return {"accepted": False, "reason": reason}
+
+        safety = evaluate_safety(
+            battery_pct=self.battery_pct,
+            e_stop_active=self.e_stop_active,
+            amcl_covariance=self.amcl_covariance,
+            low_battery_abort_pct=self.geofence.low_battery_abort_pct,
+        )
+        if not safety.ok:
+            return {"accepted": False, "reason": safety.abort_reason}
+
+        self.cancelled = False
+        self.active_task = cmd
+        threading.Thread(
+            target=self.execute_mission,
+            args=(cmd,),
+            daemon=True,
+        ).start()
+        return {"accepted": True, "command_type": "INSPECT", "zone": reason}
+
+    def _navigate_to(self, goal: tuple[float, float], *, step_sleep_sec: float = 0.08) -> (
+        tuple[bool, float, str | None]
+    ):
+        path = self.planner.plan((self.x, self.y), goal)
+        if path is None:
+            self._emit_cmd_vel(0.0, 0.0)
+            return False, math.hypot(goal[0] - self.x, goal[1] - self.y), "CORRIDOR_BLOCKED"
+
+        for wx, wy in path:
+            safety = evaluate_safety(
+                battery_pct=self.battery_pct,
+                e_stop_active=self.e_stop_active,
+                cancelled=self.cancelled,
+                amcl_covariance=self.amcl_covariance,
+                low_battery_abort_pct=self.geofence.low_battery_abort_pct,
+            )
+            if not safety.ok:
+                self._emit_cmd_vel(0.0, 0.0)
+                return False, math.hypot(goal[0] - self.x, goal[1] - self.y), safety.abort_reason
+
+            dx, dy = wx - self.x, wy - self.y
+            dist = math.hypot(dx, dy)
+            if dist > 1e-4:
+                self.yaw = math.atan2(dy, dx)
+                self._emit_cmd_vel(min(0.45, dist / 0.4), 0.0)
+            self.x, self.y = wx, wy
+            self.battery_pct = max(0.0, self.battery_pct - 0.05)
+            if step_sleep_sec > 0:
+                time.sleep(step_sleep_sec)
+
+        self._emit_cmd_vel(0.0, 0.0)
+        pose_err = math.hypot(goal[0] - self.x, goal[1] - self.y)
+        return True, pose_err, None
+
+    def execute_mission(self, cmd: dict[str, Any], *, step_sleep_sec: float = 0.04) -> dict:
+        """Undock -> Navigate -> Inspect & Publish Report -> Return to Charging Dock."""
+        wp = cmd["waypoint"]
+        goal = (float(wp["x"]), float(wp["y"]))
+        self.status = "NAVIGATING"
+        self.nav2_state = "FOLLOWING_PATH"
+        self.publish_telemetry()
+
+        ok, pose_err, abort_reason = self._navigate_to(goal, step_sleep_sec=step_sleep_sec)
+        if not ok:
+            self.status = "E_STOP" if self.e_stop_active else "RETURNING_TO_DOCK"
+            self.nav2_state = f"ABORTED:{abort_reason}"
+            self.publish_status(f"TASK_ABORTED:{abort_reason}")
+            if not self.e_stop_active:
+                dock = (float(self.geofence.dock["x"]), float(self.geofence.dock["y"]))
+                self._navigate_to(dock, step_sleep_sec=0.0)
+                self.status = "DOCKED"
+            self.active_task = None
+            self.publish_telemetry()
+            return {"completed": False, "abort_reason": abort_reason}
+
+        # Reached inspection waypoint within pose tolerance -> capture evidence
+        self.status = "INSPECTING"
+        self.nav2_state = "CAPTURING_EVIDENCE"
+        self.publish_telemetry()
+
+        report = build_inspection_report(
+            incident_id=str(cmd["incident_id"]),
+            robot_task_id=str(cmd["robot_task_id"]),
+            target_asset_id=str(cmd["target_asset_id"]),
+            pose_error_m=pose_err,
+            simulator_base_url=self.simulator_base_url,
+            artifact_root=self.artifact_root,
+        )
+        # Strip internal helper key before publishing strict canonical payload over MQTT
+        report.pop("_local_files", None)
+        report_topic = f"careops/v1/{self.hospital_id}/robots/{self.robot_code}/reports"
+        self._publish_fn(report_topic, report, qos=1, retain=False)
+
+        # Autonomously return to charging dock
+        self.status = "RETURNING_TO_DOCK"
+        self.nav2_state = "RETURNING_TO_DOCK"
+        self.publish_telemetry()
+        dock = (float(self.geofence.dock["x"]), float(self.geofence.dock["y"]))
+        self._navigate_to(dock, step_sleep_sec=step_sleep_sec)
+        self.status = "DOCKED" if self._at_dock() else "IDLE"
+        self.nav2_state = "IDLE"
+        self.active_task = None
+        self.publish_telemetry()
+        return {"completed": True, "report": report, "pose_error_m": pose_err}
+
+
+class CareOpsBridgeNode(Node):  # type: ignore[misc]
+    """ROS 2 Jazzy node wrapping `RoverMissionController` and MQTT LWT."""
+
+    def __init__(self) -> None:
+        super().__init__("careops_bridge")
+        self.declare_parameter("map_yaml", "/workspace/maps/plant_room.yaml")
+        self.declare_parameter("geofence_yaml", "/workspace/config/geofence_allowlist.yaml")
+
+        map_yaml = str(self.get_parameter("map_yaml").value)
+        geofence_yaml = str(self.get_parameter("geofence_yaml").value)
+
+        hospital_id = os.environ.get("HOSPITAL_ID", "hosp_blr_sim_01")
+        robot_code = os.environ.get("ROBOT_CODE", "ROVER-01")
+        mqtt_host = os.environ.get("MQTT_HOST", "careops-mqtt")
+        mqtt_port = int(os.environ.get("MQTT_PORT", "1883"))
+        mqtt_user = os.environ.get("MQTT_ROVER_USER", "careops_rover")
+        mqtt_pass = os.environ.get("MQTT_ROVER_PASS", "")
+        sim_url = os.environ.get("SIMULATOR_BASE_URL", "http://careops-simulator:8010")
+        artifact_dir = Path(os.environ.get("ARTIFACT_DIR", "/data/artifacts"))
+
+        self._cmd_pub = self.create_publisher(Twist, "cmd_vel_nav", 10)
+        self._estop_pub = self.create_publisher(Bool, "e_stop_active", 10)
+        self.create_subscription(Bool, "e_stop", self._on_ros_estop, 10)
+
+        mqtt_kwargs: dict[str, Any] = {
+            "client_id": f"careops-{robot_code.lower()}",
+            "protocol": mqtt.MQTTv5,
+        }
+        if hasattr(mqtt, "CallbackApiVersion"):
+            mqtt_kwargs["callback_api_version"] = mqtt.CallbackApiVersion.VERSION2
+        self._mqtt = mqtt.Client(**mqtt_kwargs)
+        if mqtt_user:
+            self._mqtt.username_pw_set(mqtt_user, mqtt_pass)
+
+        status_topic = f"careops/v1/{hospital_id}/robots/{robot_code}/status"
+        lwt_payload = json.dumps(
+            {
+                "data_origin": "SIMULATED_ROBOT",
+                "robot_code": robot_code,
+                "status": "OFFLINE",
+            }
+        )
+        self._mqtt.will_set(status_topic, payload=lwt_payload, qos=1, retain=True)
+        self._mqtt.on_connect = self._on_mqtt_connect
+        self._mqtt.on_message = self._on_mqtt_message
+        self._cmd_topic = f"careops/v1/{hospital_id}/robots/{robot_code}/commands"
+
+        self.controller = RoverMissionController(
+            hospital_id=hospital_id,
+            robot_code=robot_code,
+            geofence=GeofenceAllowlist.from_yaml(geofence_yaml),
+            planner=OccupancyGridPlanner.from_map_yaml(map_yaml),
+            simulator_base_url=sim_url,
+            artifact_root=artifact_dir,
+            publish_fn=self._mqtt_publish,
+            cmd_vel_fn=self._publish_twist,
+            estop_pub_fn=self._publish_estop_lock,
+        )
+
+        self._mqtt.connect_async(mqtt_host, mqtt_port, keepalive=15)
+        self._mqtt.loop_start()
+        self.create_timer(1.0, self._tick_1hz)
+        self.get_logger().info(
+            f"careops_bridge started for {robot_code} (MQTT {mqtt_host}:{mqtt_port})"
+        )
+
+    def _on_mqtt_connect(self, client: Any, _ud: Any, _flags: Any, rc: Any, _props: Any) -> None:
+        if rc == 0:
+            client.subscribe(self._cmd_topic, qos=1)
+            self.controller.publish_status("ONLINE")
+            self.controller.publish_telemetry()
+
+    def _on_mqtt_message(self, _client: Any, _ud: Any, msg: Any) -> None:
+        try:
+            cmd = json.loads(msg.payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.get_logger().warning(f"Invalid command JSON: {exc}")
+            return
+        res = self.controller.handle_command(cmd)
+        self.get_logger().info(f"Handled rover command: {res}")
+
+    def _mqtt_publish(
+        self, topic: str, payload: dict[str, Any], *, qos: int = 1, retain: bool = False
+    ) -> None:
+        self._mqtt.publish(topic, json.dumps(payload), qos=qos, retain=retain)
+
+    def _publish_twist(self, vx: float, wz: float) -> None:
+        msg = Twist()
+        msg.linear.x = float(vx)
+        msg.angular.z = float(wz)
+        self._cmd_pub.publish(msg)
+
+    def _publish_estop_lock(self, active: bool) -> None:
+        msg = Bool()
+        msg.data = bool(active)
+        self._estop_pub.publish(msg)
+
+    def _on_ros_estop(self, msg: Any) -> None:
+        self.controller.set_estop(bool(msg.data))
+
+    def _tick_1hz(self) -> None:
+        self.controller.publish_telemetry()
+        HEARTBEAT_FILE.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+
+
+def main() -> None:
+    if rclpy is None:
+        raise RuntimeError("rclpy not installed; run inside ROS 2 Jazzy container.")
+    rclpy.init()
+    node = CareOpsBridgeNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node._mqtt.loop_stop()
+        node.destroy_node()
+        rclpy.shutdown()
+

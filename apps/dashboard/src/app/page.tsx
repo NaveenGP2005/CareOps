@@ -3,14 +3,22 @@
 import { FaultInjectionPanel } from "@/components/FaultInjectionPanel";
 import { IncidentsPanel } from "@/components/IncidentsPanel";
 import { PlantOverview } from "@/components/PlantOverview";
+import { PlantRoomMap } from "@/components/PlantRoomMap";
 import { PumpTrendChart } from "@/components/PumpTrendChart";
-import { getAssetTelemetry, getWsUrl, listAssets, listIncidents } from "@/lib/api";
-import type { AssetItem, IncidentDetail, LiveWsMessage, TelemetryPoint } from "@/lib/types";
+import { getAssetTelemetry, getWsUrl, listAssets, listIncidents, listRobots } from "@/lib/api";
+import type {
+  AssetItem,
+  IncidentDetail,
+  LiveWsMessage,
+  RobotItem,
+  TelemetryPoint,
+} from "@/lib/types";
 import { RefreshCw, Wifi, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 export default function DashboardPage() {
   const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [robots, setRobots] = useState<RobotItem[]>([]);
   const [pumpSeries, setPumpSeries] = useState<TelemetryPoint[]>([]);
   const [incidents, setIncidents] = useState<IncidentDetail[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
@@ -19,14 +27,16 @@ export default function DashboardPage() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [a, t, inc] = await Promise.all([
+      const [a, t, inc, rob] = await Promise.all([
         listAssets(),
         getAssetTelemetry("CHW-PUMP-01", 180),
         listIncidents(),
+        listRobots().catch(() => [] as RobotItem[]),
       ]);
       setAssets(a);
       setPumpSeries(t);
       setIncidents(inc);
+      setRobots(rob);
       setLastUpdated(new Date().toLocaleTimeString());
       setApiError(null);
     } catch (err) {
@@ -64,6 +74,9 @@ export default function DashboardPage() {
             const msg = JSON.parse(evt.data) as LiveWsMessage;
             if (msg.type === "snapshot") {
               setLastUpdated(new Date().toLocaleTimeString());
+              if (msg.robots && msg.robots.length > 0) {
+                setRobots(msg.robots);
+              }
               const pump = msg.assets["CHW-PUMP-01"];
               if (pump) {
                 setPumpSeries((prev) => {
@@ -136,6 +149,7 @@ export default function DashboardPage() {
       )}
 
       <PlantOverview assets={assets} />
+      <PlantRoomMap robots={robots} assets={assets} onRefresh={() => void refreshAll()} />
       <PumpTrendChart points={pumpSeries} />
       <IncidentsPanel incidents={incidents} onRefresh={() => void refreshAll()} />
       <FaultInjectionPanel onTriggered={() => void refreshAll()} />

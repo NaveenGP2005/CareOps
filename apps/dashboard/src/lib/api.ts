@@ -2,6 +2,7 @@ import type {
   AIInvestigationReport,
   AssetItem,
   IncidentDetail,
+  RobotItem,
   TelemetryPoint,
 } from "./types";
 
@@ -110,6 +111,21 @@ export async function runInvestigation(
   return fetchJson(`/api/v1/incidents/${encodeURIComponent(incidentId)}/investigate`, {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function listRobots(): Promise<RobotItem[]> {
+  const data = await fetchJson<{ robots: RobotItem[] }>("/api/v1/robots");
+  return data.robots;
+}
+
+export async function setRobotEstop(
+  robotCode: string,
+  active: boolean
+): Promise<Record<string, unknown>> {
+  return fetchJson(`/api/v1/robots/${encodeURIComponent(robotCode)}/e-stop`, {
+    method: "POST",
+    body: JSON.stringify({ active, actor_id: "dashboard_operator" }),
   });
 }
 

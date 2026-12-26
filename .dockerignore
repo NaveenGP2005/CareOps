@@ -11,11 +11,12 @@ __pycache__
 *.egg-info
 datasets
 docs
-tests
+tests/unit
+tests/integration
+tests/e2e
+tests/chaos
 apps/dashboard/node_modules
 apps/dashboard/.next
-robotics
-ml
 observability
 data
 *.log

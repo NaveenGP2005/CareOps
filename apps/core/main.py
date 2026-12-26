@@ -10,11 +10,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from apps.core.api.approvals import router as approvals_router
+from apps.core.api.artifacts import router as artifacts_router
 from apps.core.api.assets import router as assets_router
 from apps.core.api.dev_faults import router as dev_faults_router
 from apps.core.api.errors import register_error_handlers
 from apps.core.api.incidents import router as incidents_router
 from apps.core.api.maintenance import router as maintenance_router
+from apps.core.api.robots import router as robots_router
 from apps.core.api.telegram import router as telegram_router
 from apps.core.api.telemetry import router as telemetry_router
 from apps.core.api.ws import router as ws_router
@@ -79,6 +81,8 @@ def create_app() -> FastAPI:
     app.include_router(incidents_router)
     app.include_router(approvals_router)
     app.include_router(maintenance_router)
+    app.include_router(robots_router)
+    app.include_router(artifacts_router)
     app.include_router(telegram_router)
     app.include_router(dev_faults_router)
     app.include_router(ws_router)

@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sklearn.decomposition import PCA
 
 from careops_schemas import DataOrigin
 
@@ -53,12 +52,14 @@ class AcousticAnomalyScorer:
 
     def __init__(self, *, n_components: int = 4) -> None:
         self._n_components = n_components
-        self._pca: PCA | None = None
+        self._pca: Any | None = None
         self._mean: np.ndarray | None = None
         self._std: np.ndarray | None = None
         self._error_scale: float = 1.0
 
     def fit(self, normal_waveforms: list[np.ndarray], sample_rate: int = 16000) -> None:
+        from sklearn.decomposition import PCA
+
         feats = np.vstack(
             [extract_spectral_features(w, sample_rate=sample_rate) for w in normal_waveforms]
         )
