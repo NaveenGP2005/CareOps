@@ -53,10 +53,20 @@ class Settings(BaseSettings):
     APPROVAL_TTL_SEV2_SEC: int = Field(default=1800, ge=60)
     RECOVERY_WINDOW_SEC: int = Field(default=60, ge=1)
     SIMULATOR_BASE_URL: str | None = None
+    DASHBOARD_HOST_PORT: int = Field(default=3000, ge=1, le=65535)
     CORS_ORIGINS: str = (
         "http://localhost:3000,http://127.0.0.1:3000,"
         "http://localhost:3001,http://127.0.0.1:3001"
     )
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        base = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        dynamic = [
+            f"http://localhost:{self.DASHBOARD_HOST_PORT}",
+            f"http://127.0.0.1:{self.DASHBOARD_HOST_PORT}",
+        ]
+        return list(dict.fromkeys([*base, *dynamic]))
 
     @property
     def recovery_required_ticks(self) -> int:

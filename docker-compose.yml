@@ -226,3 +226,42 @@ services:
       timeout: 5s
       retries: 12
       start_period: 15s
+
+  careops-notifier:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.notifier
+    container_name: careops-notifier
+    profiles: ["core"]
+    restart: unless-stopped
+    depends_on:
+      careops-db:
+        condition: service_healthy
+    environment:
+      CAREOPS_ENV: ${CAREOPS_ENV:-local}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@careops-db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      DATABASE_RO_URL: postgresql+asyncpg://careops_ai_ro:${POSTGRES_RO_PASSWORD:?Set POSTGRES_RO_PASSWORD in .env}@careops-db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      AI_MODE: "OFF"
+      TELEGRAM_ENABLED: ${TELEGRAM_ENABLED:-false}
+      TELEGRAM_MODE: ${TELEGRAM_MODE:-POLLING}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      VOICE_ENABLED: ${VOICE_ENABLED:-false}
+      ASSEMBLYAI_API_KEY: ${ASSEMBLYAI_API_KEY:-}
+      ASSEMBLYAI_MAX_DAILY_SEC: ${ASSEMBLYAI_MAX_DAILY_SEC:-600}
+      ASSEMBLYAI_MAX_DAILY_TTS_CHARS: ${ASSEMBLYAI_MAX_DAILY_TTS_CHARS:-10000}
+    networks:
+      - careops_backend
+    mem_limit: 128m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import pathlib, sys, time; p = pathlib.Path('/tmp/notifier_healthy'); sys.exit(0 if p.exists() and (time.time() - p.stat().st_mtime) < 30 else 1)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s

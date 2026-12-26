@@ -23,6 +23,7 @@ from apps.core.db.models import (
 )
 from apps.core.incidents.postmortem import build_postmortem
 from apps.core.incidents.state_machine import transition_incident
+from apps.core.outbox.service import enqueue_outbox_event
 from careops_schemas import DataOrigin, IncidentState, QualityFlag
 
 RECOVERY_VIB_MAX_MMS = 2.00
@@ -307,6 +308,18 @@ async def evaluate_incident_recovery(
             details_jsonb={
                 "incident_id": str(incident.id),
                 "nabh_tag": asset.nabh_tag if asset else None,
+            },
+        )
+        await enqueue_outbox_event(
+            session,
+            event_type="INCIDENT_CLOSED_POSTMORTEM",
+            payload_jsonb={
+                "incident_id": str(incident.id),
+                "incident_number": incident.incident_number,
+                "asset_code": asset.asset_code if asset else None,
+                "severity": incident.severity,
+                "closed_at": now.isoformat(),
+                "work_order_code": wo.work_order_code if wo else None,
             },
         )
 

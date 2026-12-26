@@ -1,6 +1,7 @@
 """Atomic RBAC approval redemption endpoint (`POST /api/v1/approvals/{token}/decide`)."""
 
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,6 +18,7 @@ class ApprovalDecisionRequest(BaseModel):
 
     decision: ApprovalDecision
     username: str = Field(min_length=1, max_length=64)
+    incident_id: UUID | None = None
     decided_via: str = Field(default="DASHBOARD", min_length=1, max_length=32)
     comment: str | None = Field(default=None, max_length=500)
     assigned_technician: str = Field(default="tech_ravi", min_length=1, max_length=64)
@@ -30,6 +32,7 @@ async def decide_approval(token: str, req: ApprovalDecisionRequest) -> dict[str,
             raw_token=token,
             decision=req.decision,
             username=req.username,
+            incident_id=req.incident_id,
             decided_via=req.decided_via,
             comment=req.comment,
             assigned_technician=req.assigned_technician,

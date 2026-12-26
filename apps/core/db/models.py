@@ -1,6 +1,6 @@
 """SQLAlchemy 2.x ORM models for CareOps (14 core tables + 3 operational tables)."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Double,
     ForeignKey,
@@ -424,6 +425,25 @@ class DeadLetterEvent(Base):
     raw_payload: Mapped[str] = mapped_column(Text, nullable=False)
     error_reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class VoiceUsageDaily(Base):
+    __tablename__ = "voice_usage_daily"
+    __table_args__ = (
+        CheckConstraint("stt_seconds_used >= 0", name="stt_seconds_nonneg"),
+        CheckConstraint("tts_chars_used >= 0", name="tts_chars_nonneg"),
+    )
+
+    usage_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    stt_seconds_used: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    tts_chars_used: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 

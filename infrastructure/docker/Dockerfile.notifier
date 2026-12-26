@@ -1,0 +1,21 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+RUN addgroup --system careops && adduser --system --ingroup careops careops
+
+COPY packages/careops_schemas ./packages/careops_schemas
+COPY pyproject.toml README.md ./
+COPY apps ./apps
+
+RUN pip install --upgrade pip \
+    && pip install ./packages/careops_schemas .
+
+USER careops
+
+CMD ["python", "-m", "apps.core.outbox.notifier"]
+

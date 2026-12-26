@@ -5,7 +5,7 @@ import json
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -128,7 +128,8 @@ async def mint_approval_token(
     settings: Settings,
 ) -> tuple[Approval, str]:
     """Mint single-use SHA-256 hashed approval token; store raw token in outbox_events only."""
-    raw_token = secrets.token_urlsafe(24)
+    # 18 random bytes -> 24 URL-safe chars (144-bit entropy) so `apv:A:<token>` is 30 bytes (<=64).
+    raw_token = secrets.token_urlsafe(18)
     token_hash = hash_token(raw_token)
     action_hash = hash_action(
         {
@@ -198,16 +199,38 @@ async def redeem_approval_token(
     *,
     raw_token: str,
     decision: ApprovalDecision,
-    username: str,
+    username: str | None = None,
+    telegram_user_id: int | None = None,
+    incident_id: UUID | None = None,
     decided_via: str = "DASHBOARD",
     comment: str | None = None,
     assigned_technician: str = "tech_ravi",
 ) -> dict[str, Any]:
-    """Atomically verify RBAC, redeem single-use token, create WO, and reserve spare parts."""
-    user = await session.scalar(select(User).where(User.username == username))
+    """Atomically verify RBAC & incident binding, redeem token, create WO, and reserve parts."""
+    if telegram_user_id is not None:
+        user = await session.scalar(
+            select(User).where(User.telegram_user_id == telegram_user_id)
+        )
+        actor_label = f"tg:{telegram_user_id}"
+    elif username is not None:
+        user = await session.scalar(select(User).where(User.username == username))
+        actor_label = username
+    else:
+        raise ApprovalError("Either username or telegram_user_id is required.", status_code=403)
+
     if user is None or not user.is_active:
+        await append_audit_event(
+            session,
+            actor_type="USER",
+            actor_id=actor_label,
+            entity_type="approval",
+            entity_id="unknown",
+            action="APPROVAL_UNAUTHORIZED_ACTOR",
+            details_jsonb={"decided_via": decided_via},
+        )
+        await session.commit()
         raise ApprovalError(
-            f"User '{username}' is unknown or inactive.",
+            f"Actor '{actor_label}' is unauthorized or inactive.",
             status_code=403,
         )
 
@@ -215,6 +238,26 @@ async def redeem_approval_token(
     existing = await session.scalar(select(Approval).where(Approval.token_hash == thash))
     if existing is None:
         raise ApprovalError("Approval token not found.", status_code=404)
+
+    if incident_id is not None and existing.incident_id != incident_id:
+        await append_audit_event(
+            session,
+            actor_type="USER",
+            actor_id=user.username,
+            entity_type="approval",
+            entity_id=str(existing.id),
+            action="APPROVAL_INCIDENT_MISMATCH",
+            details_jsonb={
+                "token_incident_id": str(existing.incident_id),
+                "requested_incident_id": str(incident_id),
+                "decided_via": decided_via,
+            },
+        )
+        await session.commit()
+        raise ApprovalError(
+            "Approval token is not valid for the specified incident.",
+            status_code=403,
+        )
 
     req_level = ROLE_LEVEL.get(existing.required_role, 99)
     user_level = ROLE_LEVEL.get(user.role, 0)
@@ -248,14 +291,18 @@ async def redeem_approval_token(
         else "ESCALATED"
     )
 
+    where_clauses = [
+        Approval.token_hash == thash,
+        Approval.status == "PENDING",
+        Approval.expires_at > now,
+    ]
+    if incident_id is not None:
+        where_clauses.append(Approval.incident_id == incident_id)
+
     redeemed = (
         await session.execute(
             update(Approval)
-            .where(
-                Approval.token_hash == thash,
-                Approval.status == "PENDING",
-                Approval.expires_at > now,
-            )
+            .where(*where_clauses)
             .values(
                 status=new_status,
                 decided_by_user_id=user.id,
@@ -268,7 +315,23 @@ async def redeem_approval_token(
     ).scalar_one_or_none()
 
     if redeemed is None:
+        # Refresh row state after atomic race loss so concurrent callers see actual status.
+        await session.refresh(existing)
         if existing.status != "PENDING":
+            await append_audit_event(
+                session,
+                actor_type="USER",
+                actor_id=user.username,
+                entity_type="approval",
+                entity_id=str(existing.id),
+                action="APPROVAL_REPLAY_REJECTED",
+                details_jsonb={
+                    "incident_id": str(existing.incident_id),
+                    "current_status": existing.status,
+                    "decided_via": decided_via,
+                },
+            )
+            await session.commit()
             raise ApprovalError(
                 f"Approval token has already been redeemed (status={existing.status}).",
                 status_code=409,

@@ -15,6 +15,7 @@ from apps.core.api.dev_faults import router as dev_faults_router
 from apps.core.api.errors import register_error_handlers
 from apps.core.api.incidents import router as incidents_router
 from apps.core.api.maintenance import router as maintenance_router
+from apps.core.api.telegram import router as telegram_router
 from apps.core.api.telemetry import router as telemetry_router
 from apps.core.api.ws import router as ws_router
 from apps.core.config import Settings, get_settings
@@ -64,10 +65,9 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=origins,
+        allow_origins=settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -79,6 +79,7 @@ def create_app() -> FastAPI:
     app.include_router(incidents_router)
     app.include_router(approvals_router)
     app.include_router(maintenance_router)
+    app.include_router(telegram_router)
     app.include_router(dev_faults_router)
     app.include_router(ws_router)
 
