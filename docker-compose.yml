@@ -1,8 +1,7 @@
-# CareOps Docker Compose Stack
-# Phase 0 delivers the `core` profile (PostgreSQL 17 + Eclipse Mosquitto 2.x).
+# CareOps Docker Compose Stack (Milestone 1 — `core` profile)
+# Total core memory cap: 512 + 128 + 160 + 128 + 96 = 1024 MiB (RSS well under 1 GB).
 # Future profiles (added in later phases):
-#   - `sim`      : Digital Twin sensor simulator (:8010 control API) — Phase 1
-#   - `app`      : FastAPI core backend + Next.js 15 dashboard — Phase 2
+#   - `dashboard`: Next.js 15 SRE control-plane UI — Phase 2
 #   - `robotics` : ROS 2 Jazzy + Nav2 inspection rover (`nav2_loopback_sim` / Gazebo) — Phase 5
 #   - `obs`      : Prometheus + Grafana SRE stack — Phase 6
 #   - `obs-full` : Optional Loki log aggregation (32 GB RAM profile) — Phase 6
@@ -80,3 +79,119 @@ services:
       retries: 10
       start_period: 5s
 
+  careops-core-api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.core-api
+    container_name: careops-core-api
+    profiles: ["core"]
+    restart: unless-stopped
+    depends_on:
+      careops-db:
+        condition: service_healthy
+      careops-mqtt:
+        condition: service_healthy
+    environment:
+      CAREOPS_ENV: ${CAREOPS_ENV:-local}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@careops-db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      DATABASE_RO_URL: postgresql+asyncpg://careops_ai_ro:${POSTGRES_RO_PASSWORD:?Set POSTGRES_RO_PASSWORD in .env}@careops-db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      MQTT_HOST: careops-mqtt
+      MQTT_PORT: "1883"
+      MQTT_USER: ${MQTT_USER:?Set MQTT_USER in .env}
+      MQTT_PASS: ${MQTT_PASS:?Set MQTT_PASS in .env}
+      AI_MODE: "OFF"
+      TELEGRAM_ENABLED: "false"
+      VOICE_ENABLED: "false"
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - careops_backend
+      - careops_iot
+    mem_limit: 160m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  careops-ingestion:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.ingestion
+    container_name: careops-ingestion
+    profiles: ["core"]
+    restart: unless-stopped
+    depends_on:
+      careops-db:
+        condition: service_healthy
+      careops-mqtt:
+        condition: service_healthy
+    environment:
+      CAREOPS_ENV: ${CAREOPS_ENV:-local}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@careops-db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      DATABASE_RO_URL: postgresql+asyncpg://careops_ai_ro:${POSTGRES_RO_PASSWORD:?Set POSTGRES_RO_PASSWORD in .env}@careops-db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      MQTT_HOST: careops-mqtt
+      MQTT_PORT: "1883"
+      MQTT_USER: ${MQTT_USER:?Set MQTT_USER in .env}
+      MQTT_PASS: ${MQTT_PASS:?Set MQTT_PASS in .env}
+      AI_MODE: "OFF"
+      TELEGRAM_ENABLED: "false"
+      VOICE_ENABLED: "false"
+    networks:
+      - careops_backend
+      - careops_iot
+    mem_limit: 128m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import pathlib, sys, time; p = pathlib.Path('/tmp/ingestion_healthy'); sys.exit(0 if p.exists() and (time.time() - p.stat().st_mtime) < 30 else 1)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  careops-simulator:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.simulator
+    container_name: careops-simulator
+    profiles: ["core"]
+    restart: unless-stopped
+    depends_on:
+      careops-mqtt:
+        condition: service_healthy
+    environment:
+      SIM_SEED: ${SIM_SEED:-42}
+      SIM_TICK_SECONDS: ${SIM_TICK_SECONDS:-5}
+      MQTT_HOST: careops-mqtt
+      MQTT_PORT: "1883"
+      MQTT_SIM_USER: ${MQTT_SIM_USER:?Set MQTT_SIM_USER in .env}
+      MQTT_SIM_PASS: ${MQTT_SIM_PASS:?Set MQTT_SIM_PASS in .env}
+    ports:
+      - "127.0.0.1:8010:8010"
+    networks:
+      - careops_iot
+    mem_limit: 96m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/health', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s

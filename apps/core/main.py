@@ -1,20 +1,17 @@
-"""Minimal FastAPI entrypoint for CareOps Core (Phase 0 health probes only)."""
+"""CareOps Core FastAPI application (health probes + HTTP telemetry fallback)."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated
-from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Response, status
+from sqlalchemy import text
 
+from apps.core.api.telemetry import router as telemetry_router
 from apps.core.config import Settings, get_settings
+from apps.core.db.session import dispose_engines, get_rw_engine
 from careops_schemas import DataOrigin
-
-
-def _parse_db_host_port(database_url: str) -> tuple[str, int] | None:
-    parsed = urlparse(database_url)
-    if not parsed.hostname:
-        return None
-    return parsed.hostname, parsed.port or 5432
 
 
 async def _check_tcp(host: str, port: int, timeout_sec: float = 1.5) -> bool:
@@ -27,13 +24,37 @@ async def _check_tcp(host: str, port: int, timeout_sec: float = 1.5) -> bool:
         return False
 
 
+async def _check_database(timeout_sec: float = 2.0) -> str:
+    try:
+        engine = get_rw_engine()
+
+        async def _ping() -> None:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        await asyncio.wait_for(_ping(), timeout=timeout_sec)
+        return "ok"
+    except Exception:
+        return "unreachable"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await dispose_engines()
+
+
 def create_app() -> FastAPI:
     """Construct the CareOps Core FastAPI application."""
     app = FastAPI(
         title="CareOps Core API",
         version="0.1.0",
-        description="Deterministic Hospital Infrastructure SRE Control Plane (Phase 0).",
+        description="Deterministic Hospital Infrastructure SRE Control Plane (Milestone 1).",
+        lifespan=lifespan,
     )
+    app.include_router(telemetry_router)
 
     @app.get("/api/v1/health/live", tags=["health"])
     async def health_live(
@@ -58,11 +79,7 @@ def create_app() -> FastAPI:
         if settings.DATABASE_URL is None:
             checks["database"] = "unconfigured"
         else:
-            target = _parse_db_host_port(settings.DATABASE_URL.get_secret_value())
-            if target is None:
-                checks["database"] = "invalid_config"
-            else:
-                checks["database"] = "ok" if await _check_tcp(*target) else "unreachable"
+            checks["database"] = await _check_database()
 
         if not settings.MQTT_HOST:
             checks["mqtt"] = "unconfigured"
@@ -85,4 +102,3 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
-
