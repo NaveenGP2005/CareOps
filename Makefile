@@ -28,5 +28,5 @@ lint:
 	ruff check .
 
 migrate:
-	@echo "Phase 0 placeholder: Alembic database migrations will be added in Phase 1."
+	alembic upgrade head
 
