@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "careops-schemas"
+version = "0.1.0"
+description = "Shared Pydantic v2 schemas, enums, and MQTT topic helpers for CareOps."
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "pydantic>=2.9,<3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/careops_schemas"]
+

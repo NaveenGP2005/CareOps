@@ -1,0 +1,80 @@
+# CareOps Docker Compose Stack
+# Phase 0 delivers the `core` profile (PostgreSQL 17 + Eclipse Mosquitto 2.x).
+# Future profiles (added in later phases):
+#   - `sim`      : Digital Twin sensor simulator (:8010 control API) — Phase 1
+#   - `app`      : FastAPI core backend + Next.js 15 dashboard — Phase 2
+#   - `robotics` : ROS 2 Jazzy + Nav2 inspection rover (`nav2_loopback_sim` / Gazebo) — Phase 5
+#   - `obs`      : Prometheus + Grafana SRE stack — Phase 6
+#   - `obs-full` : Optional Loki log aggregation (32 GB RAM profile) — Phase 6
+
+name: careops
+
+networks:
+  careops_backend:
+    driver: bridge
+  careops_iot:
+    driver: bridge
+
+volumes:
+  careops_pgdata:
+  careops_mqtt_data:
+
+services:
+  careops-db:
+    image: postgres:17-alpine
+    container_name: careops-db
+    profiles: ["core"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - careops_pgdata:/var/lib/postgresql/data
+    networks:
+      - careops_backend
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  careops-mqtt:
+    image: eclipse-mosquitto:2
+    container_name: careops-mqtt
+    profiles: ["core"]
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/mosquitto/config/docker-entrypoint.sh"]
+    environment:
+      MQTT_USER: ${MQTT_USER:?Set MQTT_USER in .env}
+      MQTT_PASS: ${MQTT_PASS:?Set MQTT_PASS in .env}
+      MQTT_SIM_USER: ${MQTT_SIM_USER:?Set MQTT_SIM_USER in .env}
+      MQTT_SIM_PASS: ${MQTT_SIM_PASS:?Set MQTT_SIM_PASS in .env}
+      MQTT_ROVER_USER: ${MQTT_ROVER_USER:?Set MQTT_ROVER_USER in .env}
+      MQTT_ROVER_PASS: ${MQTT_ROVER_PASS:?Set MQTT_ROVER_PASS in .env}
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./infrastructure/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./infrastructure/mosquitto/acl.conf:/mosquitto/config/acl.conf:ro
+      - ./infrastructure/mosquitto/docker-entrypoint.sh:/mosquitto/config/docker-entrypoint.sh:ro
+      - careops_mqtt_data:/mosquitto/data
+    networks:
+      - careops_iot
+      - careops_backend
+    mem_limit: 128m
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mosquitto_sub -h 127.0.0.1 -p 1883 -V mqttv5 -u \"$${MQTT_USER}\" -P \"$${MQTT_PASS}\" -t '$$SYS/broker/uptime' -C 1 -W 3 >/dev/null 2>&1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+

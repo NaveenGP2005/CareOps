@@ -1,0 +1,42 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Node / Next.js (future apps/dashboard)
+node_modules/
+.next/
+out/
+
+# Local runtime & MQTT state
+infrastructure/mosquitto/data/
+infrastructure/mosquitto/log/
+infrastructure/mosquitto/passwd
+*.db
+*.sqlite3
+
+# Datasets (raw & processed never committed)
+datasets/raw/
+datasets/processed/
+
+# Artifacts & OS junk
+data/
+.DS_Store
+Thumbs.db
+*.log
+
