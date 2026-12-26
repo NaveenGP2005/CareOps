@@ -52,6 +52,15 @@ class Settings(BaseSettings):
     APPROVAL_TTL_SEV1_SEC: int = Field(default=900, ge=60)
     APPROVAL_TTL_SEV2_SEC: int = Field(default=1800, ge=60)
     RECOVERY_WINDOW_SEC: int = Field(default=60, ge=1)
+    SIMULATOR_BASE_URL: str | None = None
+    CORS_ORIGINS: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:3001,http://127.0.0.1:3001"
+    )
+
+    @property
+    def recovery_required_ticks(self) -> int:
+        return max(1, self.RECOVERY_WINDOW_SEC // max(1, self.SIM_TICK_SECONDS))
 
 
 @lru_cache(maxsize=1)

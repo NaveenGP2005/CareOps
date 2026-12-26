@@ -320,18 +320,23 @@ async def test_all_7_fault_profiles_via_simulator_http_api(db_engine: AsyncEngin
                     assert ahu["extra_metrics"]["filter_dp_pa"] > 220.0
 
             # Allow simulator's immediate publish for CONCURRENT_INCIDENTS to persist.
-            await asyncio.sleep(2.0)
-            async with AsyncSession(db_engine) as session:
-                vib_id = await session.scalar(
-                    select(Sensor.id).where(Sensor.sensor_code == "SENS-CHW01-VIB-DE")
-                )
-                latest_vib = await session.scalar(
-                    select(SensorReadingRow.value)
-                    .where(SensorReadingRow.sensor_id == vib_id)
-                    .order_by(SensorReadingRow.recorded_at.desc())
-                    .limit(1)
-                )
-                assert latest_vib is not None and latest_vib >= 6.0
+            deadline = time.monotonic() + 8.0
+            latest_vib = None
+            while time.monotonic() < deadline:
+                async with AsyncSession(db_engine) as session:
+                    vib_id = await session.scalar(
+                        select(Sensor.id).where(Sensor.sensor_code == "SENS-CHW01-VIB-DE")
+                    )
+                    latest_vib = await session.scalar(
+                        select(SensorReadingRow.value)
+                        .where(SensorReadingRow.sensor_id == vib_id)
+                        .order_by(SensorReadingRow.recorded_at.desc())
+                        .limit(1)
+                    )
+                if latest_vib is not None and latest_vib >= 6.0:
+                    break
+                await asyncio.sleep(0.5)
+            assert latest_vib is not None and latest_vib >= 6.0
         finally:
             reset = await client.post(f"{SIM_BASE}/faults/reset")
             assert reset.status_code == 200

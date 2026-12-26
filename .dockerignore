@@ -12,7 +12,8 @@ __pycache__
 datasets
 docs
 tests
-apps/dashboard
+apps/dashboard/node_modules
+apps/dashboard/.next
 robotics
 ml
 observability

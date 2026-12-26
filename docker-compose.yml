@@ -1,7 +1,6 @@
-# CareOps Docker Compose Stack (Milestone 1 — `core` profile)
-# Total core memory cap: 512 + 128 + 160 + 128 + 96 = 1024 MiB (RSS well under 1 GB).
+# CareOps Docker Compose Stack (Milestone 2 — `core` profile)
+# Memory caps: db 512 + mqtt 128 + core-api 160 + ingestion 128 + simulator 96 + dashboard 256.
 # Future profiles (added in later phases):
-#   - `dashboard`: Next.js 15 SRE control-plane UI — Phase 2
 #   - `robotics` : ROS 2 Jazzy + Nav2 inspection rover (`nav2_loopback_sim` / Gazebo) — Phase 5
 #   - `obs`      : Prometheus + Grafana SRE stack — Phase 6
 #   - `obs-full` : Optional Loki log aggregation (32 GB RAM profile) — Phase 6
@@ -99,6 +98,8 @@ services:
       MQTT_PORT: "1883"
       MQTT_USER: ${MQTT_USER:?Set MQTT_USER in .env}
       MQTT_PASS: ${MQTT_PASS:?Set MQTT_PASS in .env}
+      SIMULATOR_BASE_URL: http://careops-simulator:8010
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000,http://localhost:${DASHBOARD_HOST_PORT:-3000},http://127.0.0.1:${DASHBOARD_HOST_PORT:-3000}
       AI_MODE: "OFF"
       TELEGRAM_ENABLED: "false"
       VOICE_ENABLED: "false"
@@ -195,3 +196,33 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
+
+  careops-dashboard:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.dashboard
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    container_name: careops-dashboard
+    profiles: ["core"]
+    restart: unless-stopped
+    depends_on:
+      careops-core-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${DASHBOARD_HOST_PORT:-3000}:3000"
+    networks:
+      - careops_backend
+    mem_limit: 256m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s

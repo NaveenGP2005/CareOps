@@ -1,4 +1,4 @@
-"""CareOps Core FastAPI application (health probes + HTTP telemetry fallback)."""
+"""CareOps Core FastAPI application (Milestone 2 — Zero-AI Deterministic SRE Control Plane)."""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -6,9 +6,17 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
+from apps.core.api.approvals import router as approvals_router
+from apps.core.api.assets import router as assets_router
+from apps.core.api.dev_faults import router as dev_faults_router
+from apps.core.api.errors import register_error_handlers
+from apps.core.api.incidents import router as incidents_router
+from apps.core.api.maintenance import router as maintenance_router
 from apps.core.api.telemetry import router as telemetry_router
+from apps.core.api.ws import router as ws_router
 from apps.core.config import Settings, get_settings
 from apps.core.db.session import dispose_engines, get_rw_engine
 from careops_schemas import DataOrigin
@@ -48,43 +56,61 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     """Construct the CareOps Core FastAPI application."""
+    settings = get_settings()
     app = FastAPI(
         title="CareOps Core API",
-        version="0.1.0",
-        description="Deterministic Hospital Infrastructure SRE Control Plane (Milestone 1).",
+        version="0.2.0",
+        description="Deterministic Hospital Infrastructure SRE Control Plane (Milestone 2).",
         lifespan=lifespan,
     )
+
+    origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    register_error_handlers(app)
+
     app.include_router(telemetry_router)
+    app.include_router(assets_router)
+    app.include_router(incidents_router)
+    app.include_router(approvals_router)
+    app.include_router(maintenance_router)
+    app.include_router(dev_faults_router)
+    app.include_router(ws_router)
 
     @app.get("/api/v1/health/live", tags=["health"])
     async def health_live(
-        settings: Annotated[Settings, Depends(get_settings)],
+        cfg: Annotated[Settings, Depends(get_settings)],
     ) -> dict[str, object]:
         return {
             "status": "live",
             "service": "careops-core",
-            "env": settings.CAREOPS_ENV,
-            "ai_mode": settings.AI_MODE,
-            "voice_enabled": settings.VOICE_ENABLED,
+            "env": cfg.CAREOPS_ENV,
+            "ai_mode": cfg.AI_MODE,
+            "voice_enabled": cfg.VOICE_ENABLED,
             "data_origin": DataOrigin.SYNTHETIC_TWIN,
         }
 
     @app.get("/api/v1/health/ready", tags=["health"])
     async def health_ready(
         response: Response,
-        settings: Annotated[Settings, Depends(get_settings)],
+        cfg: Annotated[Settings, Depends(get_settings)],
     ) -> dict[str, object]:
         checks: dict[str, str] = {}
 
-        if settings.DATABASE_URL is None:
+        if cfg.DATABASE_URL is None:
             checks["database"] = "unconfigured"
         else:
             checks["database"] = await _check_database()
 
-        if not settings.MQTT_HOST:
+        if not cfg.MQTT_HOST:
             checks["mqtt"] = "unconfigured"
         else:
-            ok = await _check_tcp(settings.MQTT_HOST, settings.MQTT_PORT)
+            ok = await _check_tcp(cfg.MQTT_HOST, cfg.MQTT_PORT)
             checks["mqtt"] = "ok" if ok else "unreachable"
 
         ready = all(state == "ok" for state in checks.values())

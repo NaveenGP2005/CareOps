@@ -205,16 +205,16 @@ async def test_partial_unique_open_incident_index(rw_engine: AsyncEngine) -> Non
         tx = await conn.begin()
         try:
             async with AsyncSession(bind=conn) as session:
-                pump1_id = await session.scalar(
-                    select(Asset.id).where(Asset.asset_code == "CHW-PUMP-01")
+                asset_id = await session.scalar(
+                    select(Asset.id).where(Asset.asset_code == "ENV-PLANT-AMB")
                 )
-                assert pump1_id is not None
+                assert asset_id is not None
                 now = datetime(2026, 12, 26, 11, 0, 0, tzinfo=UTC)
 
                 inc1 = Incident(
                     id=uuid4(),
                     incident_number=f"INC-TEST-{uuid4().hex[:8]}",
-                    asset_id=pump1_id,
+                    asset_id=asset_id,
                     severity=Severity.SEV_2.value,
                     state=IncidentState.DETECTED.value,
                     version=1,
@@ -229,7 +229,7 @@ async def test_partial_unique_open_incident_index(rw_engine: AsyncEngine) -> Non
                         inc2 = Incident(
                             id=uuid4(),
                             incident_number=f"INC-TEST-{uuid4().hex[:8]}",
-                            asset_id=pump1_id,
+                            asset_id=asset_id,
                             severity=Severity.SEV_1.value,
                             state=IncidentState.AWAITING_APPROVAL.value,
                             version=1,
@@ -247,7 +247,7 @@ async def test_partial_unique_open_incident_index(rw_engine: AsyncEngine) -> Non
                 inc3 = Incident(
                     id=uuid4(),
                     incident_number=f"INC-TEST-{uuid4().hex[:8]}",
-                    asset_id=pump1_id,
+                    asset_id=asset_id,
                     severity=Severity.SEV_2.value,
                     state=IncidentState.DETECTED.value,
                     version=1,

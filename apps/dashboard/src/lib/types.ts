@@ -1,0 +1,140 @@
+export interface MetricReading {
+  sensor_code: string;
+  value: number;
+  unit: string;
+  quality_flag: string;
+  recorded_at: string;
+}
+
+export interface OpenIncidentBadge {
+  id: string;
+  incident_number: string;
+  severity: string;
+  state: string;
+  version: number;
+}
+
+export interface AssetItem {
+  id: string;
+  asset_code: string;
+  zone_code: string;
+  zone_name: string;
+  zone_type: string;
+  brick_class: string;
+  criticality: string;
+  iso_group: string | null;
+  nabh_tag: string | null;
+  operating_state: string;
+  latest_metrics: Record<string, MetricReading>;
+  open_incident: OpenIncidentBadge | null;
+  data_origin: string;
+}
+
+export interface TelemetryPoint {
+  recorded_at: string;
+  operating_state?: string;
+  quality_flag?: string;
+  vibration_rms_mms?: number;
+  bearing_temp_c?: number;
+  motor_surface_temp_c?: number;
+  motor_current_a?: number;
+  diff_pressure_bar?: number;
+}
+
+export interface IncidentEvidenceItem {
+  id: string;
+  evidence_type: string;
+  data_origin: string;
+  source_ref_id: string | null;
+  payload: Record<string, unknown>;
+  captured_at: string;
+}
+
+export interface WorkOrderItem {
+  work_order_code: string;
+  assigned_technician: string;
+  action_type: string;
+  status: string;
+  notes: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface PendingApproval {
+  approval_id: string;
+  required_role: string;
+  status: string;
+  expires_at: string;
+  proposed_action_hash: string;
+  decided_via: string | null;
+  decided_at: string | null;
+  demo_token: string | null;
+}
+
+export interface RecoveryStatus {
+  incident_id: string;
+  work_order_code?: string;
+  human_signoff_by?: string | null;
+  window_required_sec: number;
+  consecutive_good_readings: number;
+  required_good_readings: number;
+  vibration_rms_mms?: number;
+  bearing_temp_c?: number;
+  all_readings_good?: boolean;
+  failed_window_count: number;
+  verified: boolean;
+  should_revert?: boolean;
+  evaluated_at?: string;
+}
+
+export interface InventoryItemSummary {
+  sku: string;
+  part_name: string;
+  qty_available: number;
+  qty_reserved: number;
+}
+
+export interface IncidentDetail {
+  id: string;
+  incident_number: string;
+  asset_code: string | null;
+  zone_code: string | null;
+  nabh_tag: string | null;
+  severity: string;
+  state: string;
+  version: number;
+  opened_at: string;
+  acknowledged_at: string | null;
+  mitigated_at: string | null;
+  closed_at: string | null;
+  ai_summary: Record<string, unknown>;
+  recovery: RecoveryStatus | null;
+  postmortem_available: boolean;
+  evidence: IncidentEvidenceItem[];
+  work_orders: WorkOrderItem[];
+  pending_approval: PendingApproval | null;
+  inventory: InventoryItemSummary[];
+  data_origin: string;
+}
+
+export interface LiveWsMessage {
+  type: string;
+  data_origin: string;
+  assets: Record<
+    string,
+    {
+      operating_state: string;
+      recorded_at: string;
+      metrics: Record<string, number>;
+    }
+  >;
+  incidents: Array<{
+    id: string;
+    incident_number: string;
+    severity: string;
+    state: string;
+    version: number;
+    recovery: RecoveryStatus | null;
+  }>;
+}
+

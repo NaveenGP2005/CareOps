@@ -6,6 +6,7 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 import aiomqtt
 from fastapi import FastAPI, HTTPException, status
@@ -72,7 +73,7 @@ class _SimulatorRuntime:
                     )
                     while not self._stop_event.is_set():
                         async with self._lock:
-                            readings = self.sim.step()
+                            readings = self.sim.step(now=datetime.now(UTC))
                         await self.publish_readings(client, readings)
                         self.wake_event.clear()
                         with contextlib.suppress(TimeoutError):
@@ -146,6 +147,8 @@ async def inject_fault(req: FaultInjectRequest) -> FaultInjectResponse:
             ) from exc
         for _ in range(req.advance_ticks):
             runtime.sim.step()
+        # Keep live published timestamps anchored to wall-clock UTC after fast-forwarding physics.
+        runtime.sim.sim_time = datetime.now(UTC)
         snap = runtime.sim.snapshot()
     runtime.wake_event.set()
     return FaultInjectResponse(
@@ -162,6 +165,7 @@ async def inject_fault(req: FaultInjectRequest) -> FaultInjectResponse:
 async def reset_faults() -> SimulatorStateResponse:
     async with runtime._lock:
         runtime.sim.reset_all()
+        runtime.sim.sim_time = datetime.now(UTC)
         snap = runtime.sim.snapshot()
     runtime.wake_event.set()
     return snap

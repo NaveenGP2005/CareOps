@@ -5,12 +5,13 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.core.db.models import AuditEvent
 
 GENESIS_PREV_HASH = "0" * 64
+AUDIT_ADVISORY_LOCK_KEY = 0x434152454F5053
 
 
 def compute_event_hash(
@@ -54,6 +55,11 @@ async def append_audit_event(
     """Append a hash-chained row to `audit_events` within the caller's transaction."""
     details = details_jsonb if details_jsonb is not None else {}
     timestamp = (occurred_at or datetime.now(UTC)).astimezone(UTC)
+
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": AUDIT_ADVISORY_LOCK_KEY},
+    )
 
     latest_hash = await session.scalar(
         select(AuditEvent.event_hash).order_by(AuditEvent.id.desc()).limit(1)

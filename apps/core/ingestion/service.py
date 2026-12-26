@@ -1,4 +1,4 @@
-"""Shared idempotent telemetry ingestion service (used by MQTT worker & HTTP fallback)."""
+"""Shared idempotent telemetry ingestion service + anomaly/recovery hook."""
 
 import json
 import logging
@@ -11,9 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from apps.core.anomaly.correlator import evaluate_and_correlate_for_sensors
+from apps.core.config import get_settings
 from apps.core.db.models import DeadLetterEvent, Sensor, SensorReadingRow
 from apps.core.db.partitions import ensure_monthly_partitions
-from careops_schemas import SensorReading
+from apps.core.incidents.recovery import evaluate_verifying_recoveries_for_assets
+from careops_schemas import DataOrigin, SensorReading
 
 logger = logging.getLogger("careops.ingestion")
 
@@ -27,16 +30,18 @@ class IngestResult:
 
 
 class TelemetryIngestionService:
-    """Batched, partition-aware, idempotent writer into `sensor_readings` + DLQ."""
+    """Batched, partition-aware, idempotent writer into `sensor_readings` + anomaly/recovery."""
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
-        self._sensor_map: dict[str, UUID] = {}
+        self._sensor_map: dict[str, tuple[UUID, UUID]] = {}
         self._ensured_months: set[tuple[int, int]] = set()
 
     async def _load_sensor_map(self, session: AsyncSession) -> None:
-        rows = (await session.execute(select(Sensor.sensor_code, Sensor.id))).all()
-        self._sensor_map = {code: sid for code, sid in rows}
+        rows = (
+            await session.execute(select(Sensor.sensor_code, Sensor.id, Sensor.asset_id))
+        ).all()
+        self._sensor_map = {code: (sid, aid) for code, sid, aid in rows}
 
     async def _ensure_partitions_for(
         self, session: AsyncSession, months: set[tuple[int, int]]
@@ -67,7 +72,7 @@ class TelemetryIngestionService:
         *,
         source: str = "http",
     ) -> IngestResult:
-        """Persist validated `SensorReading` objects idempotently (unknown sensors → DLQ)."""
+        """Persist validated readings idempotently and run anomaly + recovery evaluation."""
         result = IngestResult(received=len(readings))
         if not readings:
             return result
@@ -82,10 +87,11 @@ class TelemetryIngestionService:
 
             values_to_insert: list[dict[str, object]] = []
             months_needed: set[tuple[int, int]] = set()
+            sensor_to_asset: dict[UUID, UUID] = {}
 
             for reading in readings:
-                sensor_uuid = self._sensor_map.get(reading.sensor_id)
-                if sensor_uuid is None:
+                entry = self._sensor_map.get(reading.sensor_id)
+                if entry is None:
                     await self._write_dead_letter(
                         session,
                         source=source,
@@ -95,6 +101,8 @@ class TelemetryIngestionService:
                     result.dead_lettered += 1
                     continue
 
+                sensor_uuid, asset_uuid = entry
+                sensor_to_asset[sensor_uuid] = asset_uuid
                 ts = reading.recorded_at
                 months_needed.add((ts.year, ts.month))
                 values_to_insert.append(
@@ -109,6 +117,7 @@ class TelemetryIngestionService:
                     }
                 )
 
+            inserted_sensor_ids: set[UUID] = set()
             if values_to_insert:
                 await self._ensure_partitions_for(session, months_needed)
                 stmt = (
@@ -120,6 +129,24 @@ class TelemetryIngestionService:
                 inserted_rows = (await session.execute(stmt)).fetchall()
                 result.inserted = len(inserted_rows)
                 result.deduplicated = len(values_to_insert) - result.inserted
+                inserted_sensor_ids = {row[0] for row in inserted_rows}
+
+            if inserted_sensor_ids:
+                settings = get_settings()
+                origin = readings[0].data_origin if readings else DataOrigin.SYNTHETIC_TWIN
+                touched_assets = {
+                    sensor_to_asset[sid] for sid in inserted_sensor_ids if sid in sensor_to_asset
+                }
+                # First check active recovery gates; then run anomaly detection for new faults.
+                await evaluate_verifying_recoveries_for_assets(
+                    session, asset_ids=touched_assets, settings=settings
+                )
+                await evaluate_and_correlate_for_sensors(
+                    session,
+                    sensor_ids=inserted_sensor_ids,
+                    settings=settings,
+                    data_origin=origin,
+                )
 
             await session.commit()
 
@@ -161,4 +188,3 @@ class TelemetryIngestionService:
             return IngestResult(received=1, dead_lettered=1)
 
         return await self.ingest_readings([reading], source=source)
-
