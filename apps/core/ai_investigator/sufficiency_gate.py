@@ -17,7 +17,6 @@ def apply_evidence_sufficiency_gate(
     fixed_temp_high = btemp is not None and (btemp.latest >= 70.0 or btemp.max_val >= 70.0)
     vib_nominal = vib is None or vib.latest < 2.00
     curr_nominal = curr is None or curr.latest < 56.0
-    top_conf = max((h.confidence for h in report.hypotheses), default=0.0)
 
     is_pass2 = (
         context.pass_type == InvestigationPassType.POST_INSPECTION and insp is not None
@@ -39,12 +38,13 @@ def apply_evidence_sufficiency_gate(
             step = RecommendedNextStep.REQUEST_HUMAN_APPROVAL
         else:
             step = RecommendedNextStep.REQUEST_HUMAN_APPROVAL
+    elif context.pass_type == InvestigationPassType.INITIAL or insp is None:
+        # On Pass 1 (no physical inspection captured yet), NEVER allow the LLM's
+        # self-reported confidence to bypass independent rover IR/acoustic verification.
+        # Policy Engine falls back to AWAITING_APPROVAL only if the rover is unavailable.
+        step = RecommendedNextStep.RECOMMEND_ROVER_INSPECTION
     else:
-        single_sensor_temp_ambiguity = fixed_temp_high and vib_nominal and curr_nominal
-        if insp is None and (top_conf < 0.85 or single_sensor_temp_ambiguity):
-            step = RecommendedNextStep.RECOMMEND_ROVER_INSPECTION
-        else:
-            step = RecommendedNextStep.REQUEST_HUMAN_APPROVAL
+        step = RecommendedNextStep.REQUEST_HUMAN_APPROVAL
 
     return report.model_copy(
         update={

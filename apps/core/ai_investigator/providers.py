@@ -13,10 +13,79 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 SYSTEM_PROMPT = (
     "You are CareOps' strictly read-only hospital MEP reliability investigator. "
-    "Output ONLY a single JSON object matching the AIInvestigationReport schema. "
+    "Output ONLY a single JSON object matching the AIInvestigationReport schema with ALL 8 keys: "
+    "incident_id (UUID string), pass_type ('INITIAL' or 'POST_INSPECTION'), "
+    "investigation_mode ('LLM_LANGGRAPH'), hypotheses (1-3 objects with cause, confidence 0-1, "
+    "supporting_evidence_ids array, reasoning), uncertainty_statement (string <=300 chars), "
+    "recommended_next_step ('RECOMMEND_ROVER_INSPECTION' | 'REQUEST_HUMAN_APPROVAL' | "
+    "'FLAG_SENSOR_DRIFT'), proposed_remediation ({action_type, steps array <=6, "
+    "spare_parts_skus array}), briefing_summary (string <=600 chars). "
+    "Valid action_type values: SWITCH_TO_STANDBY_AND_REPLACE_BEARING, "
+    "INSPECT_SENSOR_CALIBRATION, CLEAN_FILTER_AND_CHECK_VALVE, ISOLATE_WATER_LEAK, "
+    "MANUAL_PLANT_INSPECTION. "
     "Every string in hypotheses[*].supporting_evidence_ids MUST appear verbatim in "
     "known_evidence_ids. Never invent sensor values, IDs, or physical actuation commands."
 )
+
+GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "required": [
+        "incident_id",
+        "pass_type",
+        "investigation_mode",
+        "hypotheses",
+        "uncertainty_statement",
+        "recommended_next_step",
+        "proposed_remediation",
+        "briefing_summary",
+    ],
+    "properties": {
+        "incident_id": {"type": "STRING"},
+        "pass_type": {"type": "STRING", "enum": ["INITIAL", "POST_INSPECTION"]},
+        "investigation_mode": {"type": "STRING", "enum": ["LLM_LANGGRAPH"]},
+        "hypotheses": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "required": ["cause", "confidence", "supporting_evidence_ids", "reasoning"],
+                "properties": {
+                    "cause": {"type": "STRING"},
+                    "confidence": {"type": "NUMBER"},
+                    "supporting_evidence_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "reasoning": {"type": "STRING"},
+                },
+            },
+        },
+        "uncertainty_statement": {"type": "STRING"},
+        "recommended_next_step": {
+            "type": "STRING",
+            "enum": [
+                "RECOMMEND_ROVER_INSPECTION",
+                "REQUEST_HUMAN_APPROVAL",
+                "FLAG_SENSOR_DRIFT",
+            ],
+        },
+        "proposed_remediation": {
+            "type": "OBJECT",
+            "required": ["action_type", "steps", "spare_parts_skus"],
+            "properties": {
+                "action_type": {
+                    "type": "STRING",
+                    "enum": [
+                        "SWITCH_TO_STANDBY_AND_REPLACE_BEARING",
+                        "INSPECT_SENSOR_CALIBRATION",
+                        "CLEAN_FILTER_AND_CHECK_VALVE",
+                        "ISOLATE_WATER_LEAK",
+                        "MANUAL_PLANT_INSPECTION",
+                    ],
+                },
+                "steps": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "spare_parts_skus": {"type": "ARRAY", "items": {"type": "STRING"}},
+            },
+        },
+        "briefing_summary": {"type": "STRING"},
+    },
+}
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -107,6 +176,7 @@ class LLMProviderChain:
             "generationConfig": {
                 "temperature": 0.1,
                 "responseMimeType": "application/json",
+                "responseSchema": GEMINI_RESPONSE_SCHEMA,
             },
         }
         async with httpx.AsyncClient(

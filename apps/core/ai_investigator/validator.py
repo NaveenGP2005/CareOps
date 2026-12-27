@@ -6,7 +6,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from apps.core.ai_investigator.schemas import ContextBundle, GroundingValidationResult
-from careops_schemas import AIInvestigationReport, RemediationActionType
+from careops_schemas import AIInvestigationReport, InvestigationMode, RemediationActionType
 
 _PROHIBITED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\brm\s+-rf\b", re.IGNORECASE),
@@ -61,11 +61,16 @@ def validate_grounding(
         return None, GroundingValidationResult(valid=False, errors=["Candidate output is empty."])
 
     try:
-        report = (
-            candidate
-            if isinstance(candidate, AIInvestigationReport)
-            else AIInvestigationReport.model_validate(candidate)
-        )
+        if isinstance(candidate, AIInvestigationReport):
+            report = candidate
+        else:
+            # Inject deterministic backend-owned metadata so a valid LLM diagnosis is not
+            # rejected solely for omitting incident_id, pass_type, or investigation_mode.
+            normalized = dict(candidate)
+            normalized["incident_id"] = str(context.incident_id)
+            normalized["pass_type"] = context.pass_type.value
+            normalized.setdefault("investigation_mode", InvestigationMode.LLM_LANGGRAPH.value)
+            report = AIInvestigationReport.model_validate(normalized)
     except ValidationError as exc:
         errs = [f"schema: {e['loc']}: {e['msg']}" for e in exc.errors()[:5]]
         return None, GroundingValidationResult(valid=False, errors=errs)

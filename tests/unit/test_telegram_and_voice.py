@@ -164,3 +164,16 @@ async def test_voice_adapter_blocks_when_daily_quota_exceeded() -> None:
         await adapter.synthesize_summary_tts(MagicMock(), "123456")
     assert calls == 0
 
+
+def test_telegram_triage_word_boundary_truncation() -> None:
+    from apps.core.telegram_bot.handlers import _truncate_words
+
+    sample = (
+        "Confirmed bearing degradation on CHW-PUMP-01. Switch cooling load to standby "
+        "CHW-PUMP-02 and replace SKF 6208-2RS drive-end bearing after LOTO isolation."
+    )
+    out = _truncate_words(sample, 95)
+    assert out.endswith("...")
+    assert len(out) <= 95
+    assert not out.endswith("re...")
+

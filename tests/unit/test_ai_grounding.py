@@ -287,3 +287,42 @@ async def test_provider_chain_handles_429_and_503_and_off_mode() -> None:
     with pytest.raises(LLMProviderError, match="AI_MODE is OFF"):
         await off_chain.generate_report(user_prompt="test")
 
+
+def test_validator_injects_missing_backend_owned_metadata_fields() -> None:
+    ctx = _sample_context(pass_type=InvestigationPassType.INITIAL)
+    partial = _valid_llm_payload(ctx)
+    partial.pop("incident_id")
+    partial.pop("pass_type")
+    partial.pop("investigation_mode")
+
+    report, res = validate_grounding(partial, ctx)
+    assert res.valid is True, res.errors
+    assert report is not None
+    assert report.incident_id == ctx.incident_id
+    assert report.pass_type == InvestigationPassType.INITIAL
+    assert report.investigation_mode == InvestigationMode.LLM_LANGGRAPH
+
+
+@pytest.mark.parametrize("confidence", [0.85, 0.95])
+def test_pass1_high_confidence_without_inspection_still_recommends_rover(
+    confidence: float,
+) -> None:
+    # Even with multi-sensor degradation and high LLM self-reported confidence,
+    # Pass 1 with no physical inspection report MUST recommend rover verification.
+    ctx_p1 = _sample_context(
+        pass_type=InvestigationPassType.INITIAL,
+        vib=4.20,
+        btemp=84.5,
+        curr=59.2,
+        inspection=None,
+    )
+    payload = _valid_llm_payload(ctx_p1)
+    payload["hypotheses"][0]["confidence"] = confidence
+    payload["recommended_next_step"] = RecommendedNextStep.REQUEST_HUMAN_APPROVAL.value
+
+    rep, res = validate_grounding(payload, ctx_p1)
+    assert res.valid is True, res.errors
+    assert rep is not None
+    gated = apply_evidence_sufficiency_gate(rep, ctx_p1)
+    assert gated.recommended_next_step == RecommendedNextStep.RECOMMEND_ROVER_INSPECTION
+

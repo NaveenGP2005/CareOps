@@ -163,3 +163,19 @@ def test_inspection_report_requires_data_origin() -> None:
     with pytest.raises(ValidationError):
         InspectionReport.model_validate(missing)
 
+
+def test_docked_rover_with_sufficient_battery_passes_dispatch_policy() -> None:
+    now = datetime.now(UTC)
+    wp = {"x": 4.2, "y": 2.1, "yaw": 1.57, "frame_id": "map"}
+    dec = evaluate_dispatch_policy(
+        robot_status="DOCKED",
+        battery_pct=25.0,
+        e_stop_active=False,
+        last_heartbeat_at=now,
+        waypoint=wp,
+        policy_decision_id="pol_docked_25",
+        geofence_path=GEOFENCE_YAML,
+    )
+    assert dec.allowed is True
+    assert dec.zone_code == "ROOM_MECH_A"
+

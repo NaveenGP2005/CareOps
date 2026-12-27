@@ -33,7 +33,16 @@ class TelegramClient:
 
     async def _post(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         resp = await self._http.post(f"{self._api_root}/{method}", json=payload)
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            # Never leak bot token URL in exception strings or dead_letter_events.
+            desc = ""
+            try:
+                desc = str(resp.json().get("description", ""))
+            except Exception:
+                desc = resp.reason_phrase
+            raise RuntimeError(
+                f"Telegram API {method} failed (HTTP {resp.status_code}): {desc}"
+            )
         return resp.json()
 
     async def send_message(
@@ -69,11 +78,24 @@ class TelegramClient:
         }
         return await self._post("editMessageReplyMarkup", body)
 
-    async def get_updates(self, *, offset: int | None = None, timeout: int = 20) -> dict[str, Any]:
+    async def get_updates(
+        self,
+        *,
+        offset: int | None = None,
+        timeout: int = 20,
+        allowed_updates: list[str] | None = None,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {"timeout": timeout}
         if offset is not None:
             body["offset"] = offset
+        if allowed_updates is not None:
+            body["allowed_updates"] = allowed_updates
         return await self._post("getUpdates", body)
+
+    async def delete_webhook(self, *, drop_pending_updates: bool = False) -> dict[str, Any]:
+        return await self._post(
+            "deleteWebhook", {"drop_pending_updates": drop_pending_updates}
+        )
 
     async def get_file(self, file_id: str) -> dict[str, Any]:
         return await self._post("getFile", {"file_id": file_id})

@@ -95,18 +95,17 @@ async def _serialize_incident_detail(
     if approval is not None:
         demo_token: str | None = None
         if include_demo_token and approval.status == "PENDING":
-            outbox_rows = (
-                await session.scalars(
-                    select(OutboxEvent)
-                    .where(OutboxEvent.event_type == "APPROVAL_REQUESTED")
-                    .order_by(OutboxEvent.created_at.desc())
-                    .limit(50)
+            ob = await session.scalar(
+                select(OutboxEvent)
+                .where(
+                    OutboxEvent.event_type == "APPROVAL_REQUESTED",
+                    OutboxEvent.payload_jsonb["approval_id"].astext == str(approval.id),
                 )
-            ).all()
-            for ob in outbox_rows:
-                if ob.payload_jsonb.get("approval_id") == str(approval.id):
-                    demo_token = ob.payload_jsonb.get("token")
-                    break
+                .order_by(OutboxEvent.created_at.desc())
+                .limit(1)
+            )
+            if ob is not None:
+                demo_token = ob.payload_jsonb.get("token")
         pending_approval = {
             "approval_id": str(approval.id),
             "required_role": approval.required_role,

@@ -26,6 +26,7 @@ from apps.core.db.models import (
     MaintenanceAssignmentRow,
     OutboxEvent,
     RobotTaskRow,
+    User,
     VoiceUsageDaily,
 )
 from apps.core.outbox.expiry import expire_pending_approvals
@@ -82,6 +83,16 @@ def _mock_tg_client(*, fail_status: int | None = None) -> TelegramClient:
 
 def _session(db_engine: AsyncEngine) -> AsyncSession:
     return AsyncSession(db_engine, expire_on_commit=False)
+
+
+async def _eng_anita_tg_id(db_engine: AsyncEngine) -> int:
+    """Resolve `eng_anita`'s active telegram_user_id (works with seeded or real bound ID)."""
+    async with _session(db_engine) as session:
+        tg_id = await session.scalar(
+            select(User.telegram_user_id).where(User.username == "eng_anita")
+        )
+    assert tg_id is not None, "eng_anita must have a telegram_user_id"
+    return int(tg_id)
 
 
 async def _create_test_incident_and_token(
@@ -144,6 +155,7 @@ async def _create_test_incident_and_token(
 
 
 async def test_10_concurrent_approvals_yield_exactly_1_winner(db_engine: AsyncEngine) -> None:
+    anita_tg_id = await _eng_anita_tg_id(db_engine)
     async with _session(db_engine) as session:
         inc, _apv, raw_token = await _create_test_incident_and_token(session, "UPS-CRIT-01")
 
@@ -159,9 +171,9 @@ async def test_10_concurrent_approvals_yield_exactly_1_winner(db_engine: AsyncEn
                     tg,
                     {
                         "id": f"cq_{idx}",
-                        "from": {"id": 900000002},  # eng_anita (DUTY_ENGINEER)
+                        "from": {"id": anita_tg_id},  # eng_anita (DUTY_ENGINEER)
                         "data": cb_data,
-                        "message": {"chat": {"id": 900000002}, "message_id": 100},
+                        "message": {"chat": {"id": anita_tg_id}, "message_id": 100},
                     },
                     expected_incident_id=inc.id,
                 )
@@ -221,15 +233,16 @@ async def test_unauthorized_user_and_cross_incident_token_rejected(
             assert audit_unauth is not None
 
         # 2. Token issued for Incident A CANNOT approve Incident B -> 403.
+        anita_tg_id = await _eng_anita_tg_id(db_engine)
         async with _session(db_engine) as session:
             mismatch = await handle_callback_query(
                 session,
                 tg,
                 {
                     "id": "cq_mismatch",
-                    "from": {"id": 900000002},
+                    "from": {"id": anita_tg_id},
                     "data": build_callback_data("A", token_a),
-                    "message": {"chat": {"id": 900000002}, "message_id": 102},
+                    "message": {"chat": {"id": anita_tg_id}, "message_id": 102},
                 },
                 expected_incident_id=inc_b.id,
             )
@@ -240,6 +253,7 @@ async def test_unauthorized_user_and_cross_incident_token_rejected(
 
 
 async def test_expired_approval_and_expiry_sweeper(db_engine: AsyncEngine) -> None:
+    anita_tg_id = await _eng_anita_tg_id(db_engine)
     async with _session(db_engine) as session:
         inc, apv, raw_token = await _create_test_incident_and_token(
             session, "AHU-ICU-01", ttl_override_sec=-60
@@ -254,9 +268,9 @@ async def test_expired_approval_and_expiry_sweeper(db_engine: AsyncEngine) -> No
                 tg,
                 {
                     "id": "cq_exp",
-                    "from": {"id": 900000002},
+                    "from": {"id": anita_tg_id},
                     "data": build_callback_data("A", raw_token),
-                    "message": {"chat": {"id": 900000002}, "message_id": 103},
+                    "message": {"chat": {"id": anita_tg_id}, "message_id": 103},
                 },
                 expected_incident_id=inc.id,
             )
@@ -404,4 +418,111 @@ async def test_mocked_voice_note_attaches_evidence_and_tracks_quota(
         await session.commit()
         ok, err = await verify_audit_chain(session)
         assert ok is True, err
+
+
+async def test_telegram_polling_callback_approves_and_answers_toast(
+    db_engine: AsyncEngine,
+) -> None:
+    from apps.core.outbox.notifier import poll_telegram_updates
+
+    anita_tg_id = await _eng_anita_tg_id(db_engine)
+    async with _session(db_engine) as session:
+        inc, _apv, raw_token = await _create_test_incident_and_token(session, "UPS-CRIT-01")
+
+    cb_data = build_callback_data("A", raw_token)
+    seen_methods: list[str] = []
+    answer_payloads: list[dict] = []
+    get_updates_payloads: list[dict] = []
+    stop_event = asyncio.Event()
+    delivered = False
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal delivered
+        import json as _json
+
+        method = req.url.path.rsplit("/", 1)[-1]
+        seen_methods.append(method)
+        body = _json.loads(req.content.decode("utf-8")) if req.content else {}
+        if method == "getUpdates":
+            get_updates_payloads.append(body)
+            if not delivered:
+                delivered = True
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "result": [
+                            {
+                                "update_id": 42,
+                                "callback_query": {
+                                    "id": "cq_poll_1",
+                                    "from": {"id": anita_tg_id},
+                                    "data": cb_data,
+                                    "message": {"chat": {"id": anita_tg_id}, "message_id": 77},
+                                },
+                            }
+                        ],
+                    },
+                )
+            stop_event.set()
+            return httpx.Response(200, json={"ok": True, "result": []})
+        if method == "answerCallbackQuery":
+            answer_payloads.append(body)
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    tg = TelegramClient("test-token-redacted", transport=httpx.MockTransport(handler))
+    cfg = Settings(_env_file=None, TELEGRAM_ENABLED=True, TELEGRAM_MODE="POLLING")
+    try:
+        await poll_telegram_updates(factory, tg, cfg, stop_event)
+    finally:
+        await tg.aclose()
+
+    assert "deleteWebhook" in seen_methods
+    assert get_updates_payloads[0]["allowed_updates"] == ["message", "callback_query"]
+    assert any("APPROVED -> WO-" in str(p.get("text", "")) for p in answer_payloads)
+    assert "editMessageReplyMarkup" in seen_methods
+
+    async with _session(db_engine) as session:
+        refreshed = await session.get(Incident, inc.id)
+        assert refreshed is not None
+        assert refreshed.state == IncidentState.MAINTENANCE_IN_PROGRESS.value
+
+
+async def test_dashboard_demo_token_available_after_outbox_sent(
+    db_engine: AsyncEngine,
+) -> None:
+    from apps.core.api.incidents import _serialize_incident_detail
+    from apps.core.policy.engine import redeem_approval_token
+    from careops_schemas import ApprovalDecision
+
+    async with _session(db_engine) as session:
+        inc, apv, raw_token = await _create_test_incident_and_token(session, "PANEL-MDB-01")
+        ob = await session.scalar(
+            select(OutboxEvent).where(
+                OutboxEvent.event_type == "APPROVAL_REQUESTED",
+                OutboxEvent.payload_jsonb["approval_id"].astext == str(apv.id),
+            )
+        )
+        assert ob is not None
+        ob.status = "SENT"
+        await session.commit()
+
+    async with _session(db_engine) as session:
+        inc_row = await session.get(Incident, inc.id)
+        assert inc_row is not None
+        detail = await _serialize_incident_detail(session, inc_row, include_demo_token=True)
+        assert detail["pending_approval"] is not None
+        assert detail["pending_approval"]["demo_token"] == raw_token
+
+        res = await redeem_approval_token(
+            session,
+            raw_token=detail["pending_approval"]["demo_token"],
+            decision=ApprovalDecision.APPROVE,
+            username="eng_anita",
+            incident_id=inc.id,
+        )
+        assert res["incident_state"] == IncidentState.MAINTENANCE_IN_PROGRESS.value
 

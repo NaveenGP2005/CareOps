@@ -1,5 +1,6 @@
 """Shared Telegram callback, voice-note, and outbox dispatch handlers."""
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -26,7 +27,53 @@ from apps.core.telegram_bot.client import TelegramClient, format_incident_card
 from apps.core.voice.adapter import AssemblyAIVoiceAdapter
 from careops_schemas import ApprovalDecision, DataOrigin
 
+logger = logging.getLogger("careops.telegram.handlers")
 _TERMINAL = tuple(s.strip(" '") for s in TERMINAL_INCIDENT_STATES_SQL.split(","))
+
+
+async def _send_to_recipients(
+    tg_client: TelegramClient,
+    recipients: list[int | None],
+    text: str,
+    *,
+    reply_markup: dict[str, Any] | None = None,
+) -> None:
+    """Deliver to each recipient independently so one invalid chat_id never blocks others."""
+    targets = [int(cid) for cid in recipients if cid is not None]
+    if not targets:
+        return
+    delivered = 0
+    errors: list[str] = []
+    for chat_id in targets:
+        try:
+            await tg_client.send_message(chat_id, text, reply_markup=reply_markup)
+            delivered += 1
+        except Exception as exc:
+            logger.warning("Telegram delivery failed for chat_id=%s: %s", chat_id, exc)
+            errors.append(f"chat_id={chat_id}: {exc}")
+    if delivered == 0 and errors:
+        raise RuntimeError("; ".join(errors))
+
+
+def _truncate_words(text: str, max_chars: int = 320) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[: max_chars - 3].rsplit(" ", 1)[0].rstrip(" ,.;:-")
+    return f"{cut}..." if cut else cleaned[: max_chars - 3] + "..."
+
+
+async def _safe_answer_cb(
+    tg_client: TelegramClient,
+    cq_id: str,
+    *,
+    text: str,
+    show_alert: bool = False,
+) -> None:
+    try:
+        await tg_client.answer_callback_query(cq_id, text=text[:200], show_alert=show_alert)
+    except Exception as exc:
+        logger.warning("Failed to answer Telegram callback %s: %s", cq_id, exc)
 
 
 async def handle_callback_query(
@@ -45,9 +92,6 @@ async def handle_callback_query(
     chat_id = (message.get("chat") or {}).get("id")
     message_id = message.get("message_id")
 
-    # Immediately acknowledge callback per Telegram Bot API best practice.
-    await tg_client.answer_callback_query(cq_id, text="Processing decision...")
-
     try:
         action_code, nonce = parse_callback_data(raw_data)
     except ValueError as exc:
@@ -61,9 +105,13 @@ async def handle_callback_query(
             details_jsonb={"error": str(exc)},
         )
         await session.commit()
+        await _safe_answer_cb(tg_client, cq_id, text=f"Invalid button: {exc}", show_alert=True)
         return {"ok": False, "status_code": 400, "detail": str(exc)}
 
     if tg_user_id is None:
+        await _safe_answer_cb(
+            tg_client, cq_id, text="Missing Telegram user ID.", show_alert=True
+        )
         return {"ok": False, "status_code": 403, "detail": "Missing Telegram user ID."}
 
     # Check allowlist before invoking redemption.
@@ -79,6 +127,9 @@ async def handle_callback_query(
             details_jsonb={"action_code": action_code},
         )
         await session.commit()
+        await _safe_answer_cb(
+            tg_client, cq_id, text="Unauthorized Telegram account.", show_alert=True
+        )
         return {"ok": False, "status_code": 403, "detail": "Unauthorized Telegram user."}
 
     decision = ACTION_TO_DECISION[action_code]
@@ -93,8 +144,12 @@ async def handle_callback_query(
             details_jsonb={"decided_via": "TELEGRAM"},
         )
         await session.commit()
+        await _safe_answer_cb(tg_client, cq_id, text="Flagged as False Positive.")
         if chat_id is not None and message_id is not None:
-            await tg_client.edit_message_reply_markup(int(chat_id), int(message_id))
+            try:
+                await tg_client.edit_message_reply_markup(int(chat_id), int(message_id))
+            except Exception as exc:
+                logger.warning("Failed to disable Telegram buttons: %s", exc)
         return {"ok": True, "status_code": 200, "decision": decision.value}
 
     try:
@@ -107,10 +162,27 @@ async def handle_callback_query(
             decided_via="TELEGRAM",
         )
     except ApprovalError as exc:
+        await _safe_answer_cb(tg_client, cq_id, text=f"Denied: {exc.detail}", show_alert=True)
         return {"ok": False, "status_code": exc.status_code, "detail": exc.detail}
+    except Exception as exc:
+        logger.warning("Unexpected error handling Telegram callback: %s", exc)
+        await _safe_answer_cb(
+            tg_client, cq_id, text="Internal error processing decision.", show_alert=True
+        )
+        return {"ok": False, "status_code": 500, "detail": str(exc)}
 
+    wo = result.get("work_order_code")
+    toast = (
+        f"{result['approval_status']} -> {wo}"
+        if wo
+        else f"{result['approval_status']} ({result.get('incident_state', '')})"
+    )
+    await _safe_answer_cb(tg_client, cq_id, text=toast)
     if chat_id is not None and message_id is not None:
-        await tg_client.edit_message_reply_markup(int(chat_id), int(message_id))
+        try:
+            await tg_client.edit_message_reply_markup(int(chat_id), int(message_id))
+        except Exception as exc:
+            logger.warning("Failed to disable Telegram buttons: %s", exc)
     return {"ok": True, "status_code": 200, **result}
 
 
@@ -230,7 +302,7 @@ async def dispatch_outbox_to_telegram(
                 asset_code=asset.asset_code if asset else "UNKNOWN",
                 severity=inc.severity,
                 metric_summary=f"state={inc.state}",
-                triage_summary=str(summary)[:220],
+                triage_summary=_truncate_words(str(summary), 320),
                 spare_part_stock=stock,
                 approval_nonce=token,
             )
@@ -243,9 +315,9 @@ async def dispatch_outbox_to_telegram(
                     )
                 )
             ).all()
-            for chat_id in recipients:
-                if chat_id is not None:
-                    await tg_client.send_message(int(chat_id), card_text, reply_markup=keyboard)
+            await _send_to_recipients(
+                tg_client, list(recipients), card_text, reply_markup=keyboard
+            )
         elif event.event_type in ("APPROVAL_ESCALATED", "INCIDENT_CLOSED_POSTMORTEM"):
             msg = (
                 f"[{event.event_type}] {event.payload_jsonb.get('incident_number', '')} "
@@ -264,7 +336,5 @@ async def dispatch_outbox_to_telegram(
                     )
                 )
             ).all()
-            for chat_id in recipients:
-                if chat_id is not None:
-                    await tg_client.send_message(int(chat_id), msg)
+            await _send_to_recipients(tg_client, list(recipients), msg)
 
