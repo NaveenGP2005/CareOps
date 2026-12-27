@@ -4,7 +4,7 @@ from typing import Any
 
 import httpx
 
-from apps.core.telegram_bot.callbacks import build_callback_data
+from apps.core.telegram_bot.callbacks import build_callback_data, build_wo_callback_data
 
 
 class TelegramClient:
@@ -155,6 +155,44 @@ def format_incident_card(
                     "callback_data": build_callback_data("E", approval_nonce),
                 },
             ],
+        ]
+    }
+    return text, keyboard
+
+
+def format_work_order_card(
+    *,
+    work_order_code: str,
+    incident_number: str,
+    asset_code: str,
+    action_type: str,
+    remediation_steps: list[str],
+    reserved_skus: list[str],
+    completion_nonce: str,
+) -> tuple[str, dict[str, Any]]:
+    """Build concise Work Order card with opaque `wo:C:<nonce>` Mark Repair Complete button."""
+    steps_text = (
+        "\n".join(f"• {s}" for s in remediation_steps[:5])
+        if remediation_steps
+        else "• Follow standard plant-room LOTO procedure."
+    )
+    parts_text = ", ".join(reserved_skus) if reserved_skus else "None"
+    text = (
+        f"[WORK ORDER] {work_order_code} ({incident_number})\n"
+        f"Asset: {asset_code}\n"
+        f"Action: {action_type}\n"
+        f"Reserved Parts: {parts_text}\n"
+        f"Steps:\n{steps_text}\n"
+        "Data Origin: SYNTHETIC_TWIN"
+    )
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "Mark Repair Complete",
+                    "callback_data": build_wo_callback_data(completion_nonce),
+                }
+            ]
         ]
     }
     return text, keyboard

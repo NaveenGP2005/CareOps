@@ -90,3 +90,38 @@ def test_dataset_fetcher_dry_run_and_rejections() -> None:
         with pytest.raises(ValueError, match="rejected"):
             fetch_dataset(rejected, dry_run=True)
 
+
+def test_acoustic_scorer_npz_save_load_and_honest_provenance(tmp_path) -> None:
+    from ml.acoustic_ae import (
+        FALLBACK_MODEL_LABEL,
+        MIMII_MODEL_LABEL,
+        MIMII_SOURCE_TAG,
+        SYNTHETIC_SMOKE_TAG,
+    )
+
+    rng = np.random.default_rng(7)
+    sr = 16000
+    t = np.linspace(0, 0.25, int(sr * 0.25), endpoint=False, dtype=np.float32)
+    normals = [
+        (np.sin(2 * np.pi * 120 * t) + 0.05 * rng.standard_normal(t.size)).astype(np.float32)
+        for _ in range(6)
+    ]
+    probe = np.sin(2 * np.pi * 120 * t) + 1.4 * np.sin(2 * np.pi * 4800 * t)
+
+    # Synthetic smoke model must NOT claim MIMII provenance after save/load round-trip.
+    smoke = AcousticAnomalyScorer(n_components=2)
+    smoke.fit(normals, sample_rate=sr, metadata_source=SYNTHETIC_SMOKE_TAG)
+    smoke_path = smoke.save(tmp_path / "smoke.npz")
+    loaded_smoke = AcousticAnomalyScorer.load(smoke_path)
+    res_smoke = loaded_smoke.score_waveform(probe, sample_rate=sr)
+    assert res_smoke["model_source"] == FALLBACK_MODEL_LABEL
+
+    # Verified MIMII metadata emits MIMII_PUMP_6DB_AE_V1 cleanly via safe allow_pickle=False load.
+    mimii = AcousticAnomalyScorer(n_components=2)
+    mimii.fit(normals, sample_rate=sr, metadata_source=MIMII_SOURCE_TAG)
+    mimii_path = mimii.save(tmp_path / "mimii_pump_ae.npz")
+    loaded_mimii = AcousticAnomalyScorer.load(mimii_path)
+    res_mimii = loaded_mimii.score_waveform(probe, sample_rate=sr)
+    assert res_mimii["model_source"] == MIMII_MODEL_LABEL
+    assert 0.0 <= res_mimii["acoustic_anomaly_score"] <= 1.0
+

@@ -19,6 +19,8 @@ setup(
     entry_points={
         "console_scripts": [
             "careops_bridge_node = careops_bridge.node:main",
+            "thermal_sensor_node = careops_bridge.thermal_sensor_node:main",
+            "world_thermal_sync_node = careops_bridge.world_thermal_sync_node:main",
         ],
     },
 )

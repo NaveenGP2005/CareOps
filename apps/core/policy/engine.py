@@ -511,6 +511,9 @@ async def redeem_approval_token(
                 reserved_skus.append(sku)
 
         work_order_code = f"WO-{now.year}-{uuid4().hex[:6].upper()}"
+        wo_raw_nonce = secrets.token_urlsafe(18)
+        wo_token_hash = hash_token(wo_raw_nonce)
+        wo_expires_at = now + timedelta(hours=24)
         steps_note = f" Steps: {'; '.join(frozen_steps)}." if frozen_steps else ""
         wo = MaintenanceAssignmentRow(
             id=uuid4(),
@@ -527,8 +530,32 @@ async def redeem_approval_token(
                 f"Reserved parts: {', '.join(reserved_skus) or 'None'}.{steps_note}"
             ),
             started_at=now,
+            completion_token_hash=wo_token_hash,
+            completion_expires_at=wo_expires_at,
         )
         session.add(wo)
+        await session.flush()
+
+        session.add(
+            OutboxEvent(
+                id=uuid4(),
+                event_type="WORK_ORDER_ASSIGNED",
+                payload_jsonb={
+                    "incident_id": str(incident.id),
+                    "incident_number": incident.incident_number,
+                    "work_order_code": work_order_code,
+                    "asset_code": asset.asset_code if asset else "UNKNOWN",
+                    "action_type": action_type,
+                    "remediation_steps": frozen_steps,
+                    "reserved_skus": reserved_skus,
+                    "assigned_technician": assigned_technician,
+                    "token": wo_raw_nonce,
+                    "expires_at": wo_expires_at.isoformat(),
+                },
+                status="PENDING",
+                attempts=0,
+            )
+        )
         await session.flush()
 
         # Save reserved SKUs on summary for postmortem consumption tracking.

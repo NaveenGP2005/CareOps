@@ -306,6 +306,8 @@ services:
       MQTT_ROVER_PASS: ${MQTT_ROVER_PASS:?Set MQTT_ROVER_PASS in .env}
       SIMULATOR_BASE_URL: http://careops-simulator:8010
       ARTIFACT_DIR: /data/artifacts
+      ROVER_SIM_TIME_SCALE: ${ROVER_SIM_TIME_SCALE:-1.0}
+      ACOUSTIC_MODEL_PATH: ${ACOUSTIC_MODEL_PATH:-}
     volumes:
       - careops_artifacts:/data/artifacts
     networks:

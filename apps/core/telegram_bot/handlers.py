@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from apps.core.config import Settings
+from apps.core.config import Settings, get_settings
 from apps.core.db.audit import append_audit_event
 from apps.core.db.models import (
     TERMINAL_INCIDENT_STATES_SQL,
@@ -16,14 +16,20 @@ from apps.core.db.models import (
     Incident,
     IncidentEvidence,
     InventoryItem,
+    MaintenanceAssignmentRow,
     OutboxEvent,
     User,
     Zone,
 )
 from apps.core.incidents.errors import ApprovalError
-from apps.core.policy.engine import redeem_approval_token
-from apps.core.telegram_bot.callbacks import ACTION_TO_DECISION, parse_callback_data
-from apps.core.telegram_bot.client import TelegramClient, format_incident_card
+from apps.core.incidents.maintenance import complete_work_order_service
+from apps.core.policy.engine import hash_token, redeem_approval_token
+from apps.core.telegram_bot.callbacks import ACTION_TO_DECISION, parse_any_callback_data
+from apps.core.telegram_bot.client import (
+    TelegramClient,
+    format_incident_card,
+    format_work_order_card,
+)
 from apps.core.voice.adapter import AssemblyAIVoiceAdapter
 from careops_schemas import ApprovalDecision, DataOrigin
 
@@ -93,7 +99,7 @@ async def handle_callback_query(
     message_id = message.get("message_id")
 
     try:
-        action_code, nonce = parse_callback_data(raw_data)
+        prefix, action_code, nonce = parse_any_callback_data(raw_data)
     except ValueError as exc:
         await append_audit_event(
             session,
@@ -121,16 +127,87 @@ async def handle_callback_query(
             session,
             actor_type="USER",
             actor_id=f"tg:{tg_user_id}",
-            entity_type="approval",
+            entity_type="approval" if prefix == "apv" else "maintenance_assignment",
             entity_id="unauthorized",
             action="TELEGRAM_UNAUTHORIZED_CALLBACK",
-            details_jsonb={"action_code": action_code},
+            details_jsonb={"prefix": prefix, "action_code": action_code},
         )
         await session.commit()
         await _safe_answer_cb(
             tg_client, cq_id, text="Unauthorized Telegram account.", show_alert=True
         )
         return {"ok": False, "status_code": 403, "detail": "Unauthorized Telegram user."}
+
+    if prefix == "wo":
+        if user.role not in ("TECHNICIAN", "DUTY_ENGINEER", "ADMIN"):
+            await append_audit_event(
+                session,
+                actor_type="USER",
+                actor_id=user.username,
+                entity_type="maintenance_assignment",
+                entity_id="unknown",
+                action="WORK_ORDER_COMPLETION_RBAC_DENIED",
+                details_jsonb={"user_role": user.role},
+            )
+            await session.commit()
+            await _safe_answer_cb(
+                tg_client, cq_id, text=f"Role {user.role} cannot complete WOs.", show_alert=True
+            )
+            return {"ok": False, "status_code": 403, "detail": "RBAC denied."}
+
+        tok_hash = hash_token(nonce)
+        wo = await session.scalar(
+            select(MaintenanceAssignmentRow).where(
+                MaintenanceAssignmentRow.completion_token_hash == tok_hash
+            )
+        )
+        if wo is None:
+            await append_audit_event(
+                session,
+                actor_type="USER",
+                actor_id=user.username,
+                entity_type="maintenance_assignment",
+                entity_id="unknown",
+                action="WORK_ORDER_TOKEN_REPLAY_OR_INVALID",
+                details_jsonb={"decided_via": "TELEGRAM"},
+            )
+            await session.commit()
+            await _safe_answer_cb(
+                tg_client,
+                cq_id,
+                text="Work order already completed or token invalid.",
+                show_alert=True,
+            )
+            return {
+                "ok": False,
+                "status_code": 409,
+                "detail": "Work order already completed or token invalid.",
+            }
+
+        try:
+            wo_res = await complete_work_order_service(
+                session,
+                work_order_code=wo.work_order_code,
+                human_signoff_by=user.username,
+                settings=get_settings(),
+                notes="Completed via Telegram inline button.",
+                decided_via="TELEGRAM",
+                completion_token_hash=tok_hash,
+            )
+        except ApprovalError as exc:
+            await _safe_answer_cb(
+                tg_client, cq_id, text=f"Denied: {exc.detail}", show_alert=True
+            )
+            return {"ok": False, "status_code": exc.status_code, "detail": exc.detail}
+
+        toast = f"{wo.work_order_code} completed -> Verifying 60s recovery"
+        await _safe_answer_cb(tg_client, cq_id, text=toast)
+        if chat_id is not None and message_id is not None:
+            try:
+                await tg_client.edit_message_reply_markup(int(chat_id), int(message_id))
+            except Exception as exc:
+                logger.warning("Failed to disable Telegram WO button: %s", exc)
+        return {"ok": True, "status_code": 200, **wo_res}
 
     decision = ACTION_TO_DECISION[action_code]
     if decision == ApprovalDecision.INFO:
@@ -312,6 +389,32 @@ async def dispatch_outbox_to_telegram(
                         User.telegram_user_id.is_not(None),
                         User.is_active.is_(True),
                         User.role.in_(("ADMIN", req_role)),
+                    )
+                )
+            ).all()
+            await _send_to_recipients(
+                tg_client, list(recipients), card_text, reply_markup=keyboard
+            )
+        elif event.event_type == "WORK_ORDER_ASSIGNED":
+            p = event.payload_jsonb
+            token = str(p.get("token", ""))
+            if not token:
+                return
+            card_text, keyboard = format_work_order_card(
+                work_order_code=str(p.get("work_order_code", "WO-UNKNOWN")),
+                incident_number=str(p.get("incident_number", "")),
+                asset_code=str(p.get("asset_code", "UNKNOWN")),
+                action_type=str(p.get("action_type", "")),
+                remediation_steps=list(p.get("remediation_steps") or []),
+                reserved_skus=list(p.get("reserved_skus") or []),
+                completion_nonce=token,
+            )
+            recipients = (
+                await session.scalars(
+                    select(User.telegram_user_id).where(
+                        User.telegram_user_id.is_not(None),
+                        User.is_active.is_(True),
+                        User.role.in_(("ADMIN", "DUTY_ENGINEER", "TECHNICIAN")),
                     )
                 )
             ).all()

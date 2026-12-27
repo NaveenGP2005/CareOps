@@ -1,6 +1,7 @@
 """CareOps Core FastAPI application (Milestone 2 — Zero-AI Deterministic SRE Control Plane)."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -66,6 +67,8 @@ def create_app() -> FastAPI:
     """Construct the CareOps Core FastAPI application."""
     settings = get_settings()
     configure_observability()
+    # Prevent httpx from logging full Telegram Bot API URLs containing TELEGRAM_BOT_TOKEN.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     app = FastAPI(
         title="CareOps Core API",
         version="1.0.0",

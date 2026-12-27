@@ -37,7 +37,7 @@ Every payload carries an explicit `data_origin` enum so synthetic/simulated data
 | :--- | :--- | :--- |
 | `SYNTHETIC_TWIN` | Deterministic coupled-physics plant-room simulator (`SIM_SEED=42`, `:8010`). | Real hospital BMS data. |
 | `PUBLIC_BENCHMARK` | Offline CC-licensed datasets (`MIMII`, `HUST`, `Mendeley Thermal v3`) fetched on demand via `datasets/fetch_datasets.py`. | Live hospital telemetry or clinical measurements. |
-| `SIMULATED_ROBOT` | ROS 2 Jazzy `ROVER-01` (`LOOPBACK_2D` grid-A* baseline; optional Gazebo Harmonic SDF world). Live acoustic scores emit `DETERMINISTIC_SPECTRAL_FALLBACK` until a trained `MIMII_PUMP_6DB_AE_V1` artifact is loaded in Pass 2. | Physical robot hardware or trained live AE inference. |
+| `SIMULATED_ROBOT` | ROS 2 Jazzy `ROVER-01` (pinned `ros:jazzy-ros-base` digest, 20 Hz differential-drive `/cmd_vel -> twist_mux -> /odom` + TF, `ROVER_SIM_TIME_SCALE=1.0`, decoupled `thermal_sensor_node` with `FOV <= 60°` / `range <= 2.2 m` / `σ = 0.5°C`). Live acoustic scores emit `DETERMINISTIC_SPECTRAL_FALLBACK` unless a verified `.npz` `MIMII_PUMP_6DB` artifact is set via `ACOUSTIC_MODEL_PATH`. | Physical robot hardware or unverified live AE claims. |
 | `LIVE_FACILITY_FUTURE` | Reserved schema contract for future BMS integration. | Implemented today. |
 
 ---
@@ -101,7 +101,7 @@ docker compose --profile core --profile robotics exec -T careops-rover \
 ## Security Invariants
 - **`careops_ai_ro`** PostgreSQL role is strictly `SELECT`-only (denied `INSERT`/`UPDATE`/`DELETE` and `users`/`outbox_events`).
 - **`audit_events`** is append-only (SHA-256 hash-chained with `pg_advisory_xact_lock` + DB trigger blocking `UPDATE`/`DELETE`).
-- **Telegram callbacks** strictly `<= 64` UTF-8 bytes (`apv:{A|R|E|I}:{nonce}`); atomic SQL redemption enforces RBAC, incident binding, single-use, and TTL.
+- **Telegram callbacks** strictly `<= 64` UTF-8 bytes for both approvals (`apv:{A|R|E|I}:{nonce}`) and Work Order completion (`wo:C:{nonce}`); atomic SQL redemption enforces RBAC, single-use, cross-channel invalidation, and TTL. `httpx` INFO URL logging is silenced to prevent token leaks.
 - **Network isolation:** `careops-simulator` and `careops-rover` attach only to `careops_iot` (Docker) and are blocked from PostgreSQL `5432` by Kubernetes `NetworkPolicy` (Helm).
 
 ## Cloud-Native Packaging & ₹0 Cost Breakdown

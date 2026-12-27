@@ -58,6 +58,18 @@ def generate_launch_description() -> LaunchDescription:
             ),
             Node(
                 package="careops_bridge",
+                executable="world_thermal_sync_node",
+                name="world_thermal_sync_node",
+                output="screen",
+            ),
+            Node(
+                package="careops_bridge",
+                executable="thermal_sensor_node",
+                name="thermal_sensor_node",
+                output="screen",
+            ),
+            Node(
+                package="careops_bridge",
                 executable="careops_bridge_node",
                 name="careops_bridge",
                 output="screen",

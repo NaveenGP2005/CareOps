@@ -526,3 +526,152 @@ async def test_dashboard_demo_token_available_after_outbox_sent(
         )
         assert res["incident_state"] == IncidentState.MAINTENANCE_IN_PROGRESS.value
 
+
+async def test_telegram_wo_completion_callback_and_replay_protection(
+    db_engine: AsyncEngine,
+) -> None:
+    from apps.core.policy.engine import redeem_approval_token
+    from apps.core.telegram_bot.callbacks import build_wo_callback_data
+    from careops_schemas import ApprovalDecision
+
+    anita_tg_id = await _eng_anita_tg_id(db_engine)
+    async with _session(db_engine) as session:
+        inc, _apv, raw_token = await _create_test_incident_and_token(session, "UPS-CRIT-01")
+        apv_res = await redeem_approval_token(
+            session,
+            raw_token=raw_token,
+            decision=ApprovalDecision.APPROVE,
+            username="eng_anita",
+            incident_id=inc.id,
+        )
+        wo_code = apv_res["work_order_code"]
+        ob = await session.scalar(
+            select(OutboxEvent).where(
+                OutboxEvent.event_type == "WORK_ORDER_ASSIGNED",
+                OutboxEvent.payload_jsonb["work_order_code"].astext == wo_code,
+            )
+        )
+        assert ob is not None
+        wo_nonce = ob.payload_jsonb["token"]
+
+    cb_data = build_wo_callback_data(wo_nonce)
+    assert len(cb_data.encode("utf-8")) <= 64
+
+    answer_toasts: list[str] = []
+    edited_markup = False
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal edited_markup
+        import json as _json
+
+        method = req.url.path.rsplit("/", 1)[-1]
+        body = _json.loads(req.content.decode("utf-8")) if req.content else {}
+        if method == "answerCallbackQuery":
+            answer_toasts.append(str(body.get("text", "")))
+        elif method == "editMessageReplyMarkup":
+            edited_markup = True
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    tg = TelegramClient("test-token-redacted", transport=httpx.MockTransport(handler))
+    try:
+        # 1. Unauthorized Telegram user rejected (403) + audited
+        async with _session(db_engine) as s:
+            unauth = await handle_callback_query(
+                s,
+                tg,
+                {
+                    "id": "cq_wo_unauth",
+                    "from": {"id": 999777666},
+                    "data": cb_data,
+                    "message": {"chat": {"id": 999777666}, "message_id": 50},
+                },
+            )
+            assert unauth["ok"] is False and unauth["status_code"] == 403
+
+        # 2. Authorized user completes Work Order -> VERIFYING_RECOVERY + toast + button disabled
+        async with _session(db_engine) as s:
+            ok = await handle_callback_query(
+                s,
+                tg,
+                {
+                    "id": "cq_wo_ok",
+                    "from": {"id": anita_tg_id},
+                    "data": cb_data,
+                    "message": {"chat": {"id": anita_tg_id}, "message_id": 51},
+                },
+            )
+            assert ok["ok"] is True
+            assert ok["incident_state"] == IncidentState.VERIFYING_RECOVERY.value
+            assert edited_markup is True
+            assert any(f"{wo_code} completed" in t for t in answer_toasts)
+
+        # 3. Replay of the same wo:C token is rejected (409)
+        async with _session(db_engine) as s:
+            replay = await handle_callback_query(
+                s,
+                tg,
+                {
+                    "id": "cq_wo_replay",
+                    "from": {"id": anita_tg_id},
+                    "data": cb_data,
+                    "message": {"chat": {"id": anita_tg_id}, "message_id": 51},
+                },
+            )
+            assert replay["ok"] is False and replay["status_code"] == 409
+    finally:
+        await tg.aclose()
+
+
+async def test_dashboard_wo_completion_invalidates_telegram_token(
+    db_engine: AsyncEngine,
+) -> None:
+    from apps.core.incidents.maintenance import complete_work_order_service
+    from apps.core.policy.engine import redeem_approval_token
+    from apps.core.telegram_bot.callbacks import build_wo_callback_data
+    from careops_schemas import ApprovalDecision
+
+    anita_tg_id = await _eng_anita_tg_id(db_engine)
+    async with _session(db_engine) as session:
+        inc, _apv, raw_token = await _create_test_incident_and_token(session, "PANEL-MDB-01")
+        apv_res = await redeem_approval_token(
+            session,
+            raw_token=raw_token,
+            decision=ApprovalDecision.APPROVE,
+            username="eng_anita",
+            incident_id=inc.id,
+        )
+        wo_code = apv_res["work_order_code"]
+        ob = await session.scalar(
+            select(OutboxEvent).where(
+                OutboxEvent.event_type == "WORK_ORDER_ASSIGNED",
+                OutboxEvent.payload_jsonb["work_order_code"].astext == wo_code,
+            )
+        )
+        assert ob is not None
+        wo_nonce = ob.payload_jsonb["token"]
+
+        await complete_work_order_service(
+            session,
+            work_order_code=wo_code,
+            human_signoff_by="eng_anita",
+            settings=Settings(_env_file=None),
+            decided_via="DASHBOARD",
+        )
+
+    tg = _mock_tg_client()
+    try:
+        async with _session(db_engine) as session:
+            stale = await handle_callback_query(
+                session,
+                tg,
+                {
+                    "id": "cq_wo_stale",
+                    "from": {"id": anita_tg_id},
+                    "data": build_wo_callback_data(wo_nonce),
+                    "message": {"chat": {"id": anita_tg_id}, "message_id": 60},
+                },
+            )
+            assert stale["ok"] is False and stale["status_code"] == 409
+    finally:
+        await tg.aclose()
+

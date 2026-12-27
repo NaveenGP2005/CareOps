@@ -26,6 +26,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 HEARTBEAT_FILE = Path("/tmp/notifier_healthy")
 STANDBY_EVENT_TYPES: tuple[str, ...] = (
     "APPROVAL_REQUESTED",
+    "WORK_ORDER_ASSIGNED",
     "APPROVAL_ESCALATED",
     "INCIDENT_CLOSED_POSTMORTEM",
 )

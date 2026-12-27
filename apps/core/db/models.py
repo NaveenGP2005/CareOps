@@ -331,6 +331,12 @@ class MaintenanceAssignmentRow(Base):
     __table_args__ = (
         CheckConstraint(f"action_type IN ({_REMEDIATION_ACTIONS})", name="action_type_valid"),
         CheckConstraint(f"status IN ({_MAINTENANCE_STATUSES})", name="status_valid"),
+        Index(
+            "uq_maintenance_completion_token_hash",
+            "completion_token_hash",
+            unique=True,
+            postgresql_where=text("completion_token_hash IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -350,6 +356,10 @@ class MaintenanceAssignmentRow(Base):
     notes: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completion_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    completion_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class InventoryItem(Base):

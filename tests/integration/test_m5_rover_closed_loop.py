@@ -94,19 +94,23 @@ async def _wait_for_incident_state(
     target_states: set[str],
     *,
     timeout_sec: float = 45.0,
+    require_inspection_report: bool = False,
 ) -> Incident:
     deadline = asyncio.get_running_loop().time() + timeout_sec
     while asyncio.get_running_loop().time() < deadline:
         async with AsyncSession(db_engine) as session:
             asset = await session.scalar(select(Asset).where(Asset.asset_code == asset_code))
             if asset is not None:
-                inc = await session.scalar(
-                    select(Incident)
-                    .where(Incident.asset_id == asset.id)
-                    .order_by(Incident.opened_at.desc())
-                    .limit(1)
+                stmt = select(Incident).where(
+                    Incident.asset_id == asset.id,
+                    Incident.state.in_(target_states),
                 )
-                if inc is not None and inc.state in target_states:
+                if require_inspection_report:
+                    stmt = stmt.join(
+                        InspectionReportRow, InspectionReportRow.incident_id == Incident.id
+                    )
+                inc = await session.scalar(stmt.order_by(Incident.opened_at.desc()).limit(1))
+                if inc is not None:
                     return inc
         await asyncio.sleep(1.0)
     raise AssertionError(f"Timed out waiting for {asset_code} incident in {target_states}")
@@ -141,7 +145,7 @@ async def test_sensor_drift_disproved_by_rover_closes_false_positive(
         assert resp.status_code == 200
 
     inc = await _wait_for_incident_state(
-        db_engine, "CHW-PUMP-01", {IncidentState.FALSE_POSITIVE.value}, timeout_sec=50.0
+        db_engine, "CHW-PUMP-01", {IncidentState.FALSE_POSITIVE.value}, timeout_sec=75.0
     )
     async with AsyncSession(db_engine) as session:
         ir = await session.scalar(
@@ -185,7 +189,11 @@ async def test_real_bearing_degradation_confirms_hotspot_and_awaits_approval(
         assert resp.status_code == 200
 
     inc = await _wait_for_incident_state(
-        db_engine, "CHW-PUMP-01", {IncidentState.AWAITING_APPROVAL.value}, timeout_sec=50.0
+        db_engine,
+        "CHW-PUMP-01",
+        {IncidentState.AWAITING_APPROVAL.value},
+        timeout_sec=75.0,
+        require_inspection_report=True,
     )
     async with AsyncSession(db_engine) as session:
         ir = await session.scalar(

@@ -261,7 +261,7 @@ async def test_api_investigate_off_mode_persists_report_and_audit(
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.post(
             f"{API_BASE}/api/v1/incidents/{inc.id}/investigate",
-            json={"pass_type": "INITIAL", "force_deterministic": False},
+            json={"pass_type": "INITIAL", "force_deterministic": True},
         )
     assert resp.status_code == 200
     assert resp.headers.get("X-CareOps-DB-Role") == "careops_ai_ro"

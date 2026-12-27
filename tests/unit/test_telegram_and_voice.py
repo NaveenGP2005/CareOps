@@ -177,3 +177,26 @@ def test_telegram_triage_word_boundary_truncation() -> None:
     assert len(out) <= 95
     assert not out.endswith("re...")
 
+
+def test_wo_completion_callback_data_and_httpx_log_silenced() -> None:
+    import logging
+
+    from apps.core.main import create_app
+    from apps.core.telegram_bot.callbacks import (
+        MAX_CALLBACK_DATA_BYTES,
+        build_wo_callback_data,
+        parse_any_callback_data,
+    )
+
+    nonce = "AbCdEfGh1234567890_-abcd"
+    cb = build_wo_callback_data(nonce)
+    assert len(cb.encode("utf-8")) <= MAX_CALLBACK_DATA_BYTES
+    assert parse_any_callback_data(cb) == ("wo", "C", nonce)
+
+    for bad in ("wo:X:" + nonce, "wo:C:short", "wo:C:" + "x" * 62):
+        with pytest.raises(ValueError):
+            parse_any_callback_data(bad)
+
+    create_app()
+    assert logging.getLogger("httpx").level >= logging.WARNING
+
