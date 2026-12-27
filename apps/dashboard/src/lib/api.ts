@@ -36,6 +36,14 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
+export async function getHealthLive(): Promise<{
+  ai_mode: string;
+  voice_enabled?: boolean;
+  env?: string;
+}> {
+  return fetchJson("/api/v1/health/live");
+}
+
 export async function listAssets(): Promise<AssetItem[]> {
   const data = await fetchJson<{ assets: AssetItem[] }>("/api/v1/assets");
   return data.assets;

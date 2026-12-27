@@ -65,9 +65,23 @@ async def _serialize_incident_detail(
     ev_rows = (
         await session.scalars(
             select(IncidentEvidence)
-            .where(IncidentEvidence.incident_id == incident.id)
+            .where(
+                IncidentEvidence.incident_id == incident.id,
+                IncidentEvidence.evidence_type != "VOICE_NOTE",
+            )
             .order_by(IncidentEvidence.captured_at.desc())
             .limit(30)
+        )
+    ).all()
+    voice_rows = (
+        await session.scalars(
+            select(IncidentEvidence)
+            .where(
+                IncidentEvidence.incident_id == incident.id,
+                IncidentEvidence.evidence_type == "VOICE_NOTE",
+            )
+            .order_by(IncidentEvidence.captured_at.desc())
+            .limit(20)
         )
     ).all()
     wo_rows = (
@@ -163,6 +177,19 @@ async def _serialize_incident_detail(
                 "captured_at": ev.captured_at.isoformat(),
             }
             for ev in ev_rows
+        ],
+        "voice_notes": [
+            {
+                "id": str(vn.id),
+                "transcript": str((vn.payload_jsonb or {}).get("transcript") or ""),
+                "duration_sec": (vn.payload_jsonb or {}).get("duration_sec"),
+                "telegram_user_id": (vn.payload_jsonb or {}).get("telegram_user_id"),
+                "source_ref_id": vn.source_ref_id,
+                "data_origin": vn.data_origin,
+                "captured_at": vn.captured_at.isoformat(),
+                "created_at": vn.captured_at.isoformat(),
+            }
+            for vn in voice_rows
         ],
         "work_orders": [
             {

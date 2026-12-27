@@ -118,10 +118,16 @@ async def poll_telegram_updates(
                         logger.warning("Telegram callback handler error: %s", exc)
                     continue
                 msg = upd.get("message")
-                if msg is not None and msg.get("voice") and settings.VOICE_ENABLED:
+                if msg is not None and msg.get("voice"):
                     try:
                         async with session_factory() as s:
-                            await handle_voice_message(s, tg_client, voice_adapter, msg)
+                            out = await handle_voice_message(s, tg_client, voice_adapter, msg)
+                        logger.info(
+                            "Telegram voice processed: ok=%s attached=%s skipped=%s",
+                            out.get("ok"),
+                            out.get("attached"),
+                            out.get("skipped", False),
+                        )
                     except Exception as exc:
                         logger.warning("Telegram voice handler error: %s", exc)
         except asyncio.CancelledError:

@@ -326,3 +326,28 @@ def test_pass1_high_confidence_without_inspection_still_recommends_rover(
     gated = apply_evidence_sufficiency_gate(rep, ctx_p1)
     assert gated.recommended_next_step == RecommendedNextStep.RECOMMEND_ROVER_INSPECTION
 
+
+def test_pass2_rejects_sensor_calibration_when_rover_confirms_hotspot() -> None:
+    ctx_real = _sample_context(
+        pass_type=InvestigationPassType.POST_INSPECTION,
+        vib=3.85,
+        btemp=78.0,
+        curr=56.5,
+        inspection={
+            "id": "insp-hot-01",
+            "thermal_max_c": 76.6,
+            "thermal_delta_c": 46.6,
+            "acoustic_score": 0.91,
+            "leak_detected": False,
+        },
+    )
+    bad = _valid_llm_payload(ctx_real)
+    bad["recommended_next_step"] = RecommendedNextStep.REQUEST_HUMAN_APPROVAL.value
+    bad["proposed_remediation"]["action_type"] = (
+        RemediationActionType.INSPECT_SENSOR_CALIBRATION.value
+    )
+    rep, res = validate_grounding(bad, ctx_real)
+    assert rep is None
+    assert res.valid is False
+    assert any("physical_evidence_contradiction" in e for e in res.errors)
+

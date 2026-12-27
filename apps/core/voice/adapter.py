@@ -1,6 +1,9 @@
 """Cost-guarded optional AssemblyAI adapter (strictly NO LLM Gateway or Realtime WS)."""
 
+import asyncio
+import logging
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 from sqlalchemy import select
@@ -9,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.core.config import Settings
 from apps.core.db.models import VoiceUsageDaily
+
+logger = logging.getLogger("careops.voice.adapter")
 
 ASSEMBLYAI_BASE_URL = "https://api.assemblyai.com"
 _FORBIDDEN_SUBSTRINGS = ("/llm", "llm-gateway", "ws://", "wss://", "/realtime")
@@ -37,8 +42,26 @@ def assert_allowed_voice_url(url: str) -> None:
         raise VoiceEndpointForbiddenError(f"Non-allowlisted AssemblyAI URL rejected: {url!r}")
 
 
+def _raise_for_assemblyai_status(resp: httpx.Response, stage: str) -> None:
+    if resp.status_code >= 400:
+        logger.warning(
+            "AssemblyAI %s failed (HTTP %s): %s",
+            stage,
+            resp.status_code,
+            resp.text,
+        )
+        resp.raise_for_status()
+
+
+def _build_speech_models(configured_model: str) -> list[str]:
+    model = (configured_model or "").strip()
+    if not model:
+        return []
+    return list(dict.fromkeys([model, "universal-2"]))
+
+
 class AssemblyAIVoiceAdapter:
-    """Pre-recorded STT (`assemblyai-stt-3-7` → `universal-2`) and opt-in `TTS-1.1` adapter."""
+    """Pre-recorded STT (plural `speech_models`) and opt-in `TTS-1.1` adapter."""
 
     def __init__(
         self,
@@ -104,31 +127,69 @@ class AssemblyAIVoiceAdapter:
 
         async with httpx.AsyncClient(transport=self._transport, timeout=30.0) as client:
             up_resp = await client.post(upload_url, headers=headers, content=audio_bytes)
-            up_resp.raise_for_status()
+            _raise_for_assemblyai_status(up_resp, "upload")
             audio_url = up_resp.json()["upload_url"]
 
-            model = self._settings.ASSEMBLYAI_STT_MODEL
+            payload: dict[str, Any] = {"audio_url": audio_url}
+            speech_models = _build_speech_models(self._settings.ASSEMBLYAI_STT_MODEL)
+            if speech_models:
+                payload["speech_models"] = speech_models
+
             t_resp = await client.post(
                 transcript_url,
                 headers=headers,
-                json={"audio_url": audio_url, "speech_model": model},
+                json=payload,
             )
-            if t_resp.status_code >= 400 and model != "universal-2":
+            if t_resp.status_code >= 400 and speech_models and speech_models != ["universal-2"]:
+                logger.warning(
+                    "AssemblyAI transcript failed with speech_models=%s (HTTP %s): %s; "
+                    "retrying with ['universal-2']",
+                    speech_models,
+                    t_resp.status_code,
+                    t_resp.text,
+                )
                 t_resp = await client.post(
                     transcript_url,
                     headers=headers,
-                    json={"audio_url": audio_url, "speech_model": "universal-2"},
+                    json={"audio_url": audio_url, "speech_models": ["universal-2"]},
                 )
-            t_resp.raise_for_status()
+            _raise_for_assemblyai_status(t_resp, "transcript")
             data = t_resp.json()
-            text = data.get("text")
-            if text is None:
+            status_val = str(data.get("status") or "").lower()
+            text_val = data.get("text")
+
+            if status_val == "error":
+                err_msg = data.get("error") or "unknown AssemblyAI transcription error"
+                logger.warning("AssemblyAI transcript status=error: %s", err_msg)
+                raise RuntimeError(f"AssemblyAI transcription error: {err_msg}")
+
+            if text_val is None or status_val in ("queued", "processing"):
                 tid = data["id"]
                 poll_url = f"{transcript_url}/{tid}"
                 assert_allowed_voice_url(poll_url)
-                p_resp = await client.get(poll_url, headers=headers)
-                p_resp.raise_for_status()
-                text = p_resp.json().get("text", "")
+                for attempt in range(1, 21):
+                    await asyncio.sleep(1.0)
+                    p_resp = await client.get(poll_url, headers=headers)
+                    _raise_for_assemblyai_status(p_resp, "transcript_poll")
+                    p_data = p_resp.json()
+                    p_status = str(p_data.get("status") or "").lower()
+                    if p_status == "error":
+                        err_msg = p_data.get("error") or "unknown AssemblyAI transcription error"
+                        logger.warning("AssemblyAI poll status=error: %s", err_msg)
+                        raise RuntimeError(f"AssemblyAI transcription error: {err_msg}")
+                    if p_status == "completed" or p_data.get("text") is not None:
+                        text_val = p_data.get("text")
+                        break
+                    logger.info(
+                        "AssemblyAI transcript %s still %s (poll %d/20)",
+                        tid,
+                        p_status or "pending",
+                        attempt,
+                    )
+                else:
+                    raise TimeoutError(f"AssemblyAI transcript {tid} timed out while polling.")
+
+            text = (str(text_val) if text_val is not None else "").strip()
 
         usage.stt_seconds_used += duration_sec
         usage.updated_at = datetime.now(UTC)
@@ -163,7 +224,7 @@ class AssemblyAIVoiceAdapter:
                 headers=headers,
                 json={"text": summary_text, "model": "TTS-1.1"},
             )
-            resp.raise_for_status()
+            _raise_for_assemblyai_status(resp, "tts")
             audio = resp.content
 
         usage.tts_chars_used += char_count

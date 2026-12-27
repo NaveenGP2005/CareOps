@@ -1,6 +1,8 @@
 """Shared Telegram callback, voice-note, and outbox dispatch handlers."""
 
 import logging
+import re
+import time
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -12,6 +14,7 @@ from apps.core.config import Settings, get_settings
 from apps.core.db.audit import append_audit_event
 from apps.core.db.models import (
     TERMINAL_INCIDENT_STATES_SQL,
+    Approval,
     Asset,
     Incident,
     IncidentEvidence,
@@ -24,13 +27,22 @@ from apps.core.db.models import (
 from apps.core.incidents.errors import ApprovalError
 from apps.core.incidents.maintenance import complete_work_order_service
 from apps.core.policy.engine import hash_token, redeem_approval_token
-from apps.core.telegram_bot.callbacks import ACTION_TO_DECISION, parse_any_callback_data
+from apps.core.telegram_bot.callbacks import (
+    ACTION_TO_DECISION,
+    build_callback_data,
+    build_wo_callback_data,
+    parse_any_callback_data,
+)
 from apps.core.telegram_bot.client import (
     TelegramClient,
     format_incident_card,
     format_work_order_card,
 )
-from apps.core.voice.adapter import AssemblyAIVoiceAdapter
+from apps.core.voice.adapter import (
+    AssemblyAIVoiceAdapter,
+    VoiceDisabledError,
+    VoiceQuotaExceededError,
+)
 from careops_schemas import ApprovalDecision, DataOrigin
 
 logger = logging.getLogger("careops.telegram.handlers")
@@ -263,6 +275,117 @@ async def handle_callback_query(
     return {"ok": True, "status_code": 200, **result}
 
 
+_NEGATION_RE = re.compile(r"\b(don't|do not|not|cancel|hold)\b", re.IGNORECASE)
+_APPROVE_INTENT_RE = re.compile(r"\b(approve|confirm work order|go ahead)\b", re.IGNORECASE)
+_COMPLETE_INTENT_RE = re.compile(
+    r"\b(complete|repair done|finished|fixed)\b", re.IGNORECASE
+)
+_FALSE_POS_INTENT_RE = re.compile(
+    r"\b(false positive|sensor drift|dismiss)\b", re.IGNORECASE
+)
+
+
+def detect_voice_intent(transcript: str, incident_state: str) -> str | None:
+    """Return 'APPROVE' | 'REJECT_FP' | 'COMPLETE' | None with negation guard."""
+    text = (transcript or "").strip()
+    if not text or _NEGATION_RE.search(text):
+        return None
+    if incident_state == "AWAITING_APPROVAL":
+        if _FALSE_POS_INTENT_RE.search(text):
+            return "REJECT_FP"
+        if _APPROVE_INTENT_RE.search(text):
+            return "APPROVE"
+    elif incident_state == "MAINTENANCE_IN_PROGRESS" and _COMPLETE_INTENT_RE.search(text):
+        return "COMPLETE"
+    return None
+
+
+async def _lookup_voice_confirm_markup(
+    session: AsyncSession,
+    incident: Incident,
+    intent: str,
+) -> tuple[str, dict[str, Any]] | None:
+    """Build single-use cryptographic confirmation button for a detected voice intent."""
+    if intent in ("APPROVE", "REJECT_FP"):
+        apv = await session.scalar(
+            select(Approval)
+            .where(Approval.incident_id == incident.id, Approval.status == "PENDING")
+            .order_by(Approval.expires_at.desc())
+            .limit(1)
+        )
+        if apv is None:
+            return None
+        ob = await session.scalar(
+            select(OutboxEvent)
+            .where(
+                OutboxEvent.event_type == "APPROVAL_REQUESTED",
+                OutboxEvent.payload_jsonb["approval_id"].astext == str(apv.id),
+            )
+            .order_by(OutboxEvent.created_at.desc())
+            .limit(1)
+        )
+        nonce = (ob.payload_jsonb or {}).get("token") if ob is not None else None
+        if not nonce:
+            return None
+        if intent == "APPROVE":
+            btn = {
+                "text": "Approve Work Order",
+                "callback_data": build_callback_data("A", str(nonce)),
+            }
+            return ("Confirm Approve Work Order", {"inline_keyboard": [[btn]]})
+        btn = {
+            "text": "Reject / False Positive",
+            "callback_data": build_callback_data("R", str(nonce)),
+        }
+        return ("Confirm False Positive / Reject", {"inline_keyboard": [[btn]]})
+
+    if intent == "COMPLETE":
+        wo = await session.scalar(
+            select(MaintenanceAssignmentRow)
+            .where(
+                MaintenanceAssignmentRow.incident_id == incident.id,
+                MaintenanceAssignmentRow.completion_token_hash.is_not(None),
+            )
+            .order_by(MaintenanceAssignmentRow.started_at.desc())
+            .limit(1)
+        )
+        if wo is None:
+            return None
+        ob = await session.scalar(
+            select(OutboxEvent)
+            .where(
+                OutboxEvent.event_type == "WORK_ORDER_ASSIGNED",
+                OutboxEvent.payload_jsonb["work_order_code"].astext == wo.work_order_code,
+            )
+            .order_by(OutboxEvent.created_at.desc())
+            .limit(1)
+        )
+        nonce = (ob.payload_jsonb or {}).get("token") if ob is not None else None
+        if not nonce:
+            return None
+        btn = {
+            "text": f"Mark {wo.work_order_code} Complete",
+            "callback_data": build_wo_callback_data(str(nonce)),
+        }
+        return (f"Confirm {wo.work_order_code} Complete", {"inline_keyboard": [[btn]]})
+    return None
+
+
+async def _safe_reply_voice(
+    tg_client: TelegramClient,
+    chat_id: Any,
+    text: str,
+    *,
+    reply_markup: dict[str, Any] | None = None,
+) -> None:
+    if chat_id is None:
+        return
+    try:
+        await tg_client.send_message(int(chat_id), text, reply_markup=reply_markup)
+    except Exception as exc:
+        logger.warning("Failed to send Telegram voice reply to chat_id=%s: %s", chat_id, exc)
+
+
 async def handle_voice_message(
     session: AsyncSession,
     tg_client: TelegramClient,
@@ -277,38 +400,103 @@ async def handle_voice_message(
     duration_sec = int(voice.get("duration") or 1)
     from_user = message.get("from") or {}
     tg_user_id = from_user.get("id")
+    chat_id = (message.get("chat") or {}).get("id")
 
-    if not file_id:
-        return {"ok": False, "detail": "No voice file_id present."}
-
-    file_meta = await tg_client.get_file(str(file_id))
-    file_path = (file_meta.get("result") or {}).get("file_path")
-    if not file_path:
-        return {"ok": False, "detail": "Telegram getFile returned no file_path."}
-
-    audio_bytes = await tg_client.download_file(str(file_path))
-    transcript = await voice_adapter.transcribe_ogg(
-        session, audio_bytes, duration_sec=duration_sec
+    logger.info(
+        "Voice message received: user_id=%s chat_id=%s duration_sec=%s",
+        tg_user_id,
+        chat_id,
+        duration_sec,
     )
 
-    target_incident_id = incident_id
-    if target_incident_id is None:
-        open_inc = await session.scalar(
+    if not voice_adapter._settings.VOICE_ENABLED:
+        logger.info("Voice message skipped: VOICE_ENABLED=false (user_id=%s)", tg_user_id)
+        await _safe_reply_voice(
+            tg_client, chat_id, "Voice notes are disabled (VOICE_ENABLED=false)."
+        )
+        return {"ok": False, "skipped": True, "detail": "VOICE_ENABLED=false"}
+
+    if not file_id:
+        logger.info("Voice message skipped: missing file_id (user_id=%s)", tg_user_id)
+        await _safe_reply_voice(tg_client, chat_id, "Voice note missing file metadata.")
+        return {"ok": False, "skipped": True, "detail": "No voice file_id present."}
+
+    if tg_user_id is not None:
+        user = await session.scalar(select(User).where(User.telegram_user_id == int(tg_user_id)))
+        if user is None or not user.is_active:
+            logger.info("Voice message skipped: unauthorized user_id=%s", tg_user_id)
+            await _safe_reply_voice(tg_client, chat_id, "Unauthorized Telegram account.")
+            return {"ok": False, "skipped": True, "detail": "Unauthorized Telegram user."}
+
+    try:
+        file_meta = await tg_client.get_file(str(file_id))
+        file_path = (file_meta.get("result") or {}).get("file_path")
+        if not file_path:
+            logger.info("Voice message skipped: Telegram getFile returned no file_path")
+            await _safe_reply_voice(
+                tg_client, chat_id, "Voice transcription failed — check notifier logs."
+            )
+            return {"ok": False, "detail": "Telegram getFile returned no file_path."}
+
+        audio_bytes = await tg_client.download_file(str(file_path))
+        t0 = time.monotonic()
+        transcript = await voice_adapter.transcribe_ogg(
+            session, audio_bytes, duration_sec=duration_sec
+        )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "AssemblyAI transcription completed: chars=%d latency_ms=%d user_id=%s",
+            len(transcript),
+            latency_ms,
+            tg_user_id,
+        )
+    except VoiceDisabledError:
+        logger.info("Voice message skipped: voice disabled or API key missing")
+        await _safe_reply_voice(
+            tg_client, chat_id, "Voice notes are disabled or API key is missing."
+        )
+        return {"ok": False, "skipped": True, "detail": "Voice adapter disabled."}
+    except VoiceQuotaExceededError as exc:
+        logger.info("Voice message skipped: daily cap reached (%s)", exc)
+        await _safe_reply_voice(
+            tg_client, chat_id, "Daily voice transcription quota reached."
+        )
+        return {"ok": False, "skipped": True, "detail": str(exc)}
+    except Exception as exc:
+        logger.warning("Voice transcription failed: %s", exc)
+        await _safe_reply_voice(
+            tg_client, chat_id, "Voice transcription failed — check notifier logs."
+        )
+        return {"ok": False, "detail": str(exc)}
+
+    target_incident: Incident | None = None
+    if incident_id is not None:
+        target_incident = await session.get(Incident, incident_id)
+    else:
+        target_incident = await session.scalar(
             select(Incident)
             .where(Incident.state.not_in(_TERMINAL))
             .order_by(Incident.opened_at.desc())
             .limit(1)
         )
-        if open_inc is not None:
-            target_incident_id = open_inc.id
 
-    if target_incident_id is None:
+    snippet = _truncate_words(transcript, 180)
+    if target_incident is None:
         await session.commit()
+        logger.info(
+            "Voice note transcribed but not attached: no open incident (chars=%d)",
+            len(transcript),
+        )
+        await _safe_reply_voice(
+            tg_client,
+            chat_id,
+            f'No open incident to attach voice note. Transcript: "{snippet}"',
+        )
         return {"ok": True, "attached": False, "transcript": transcript}
 
     ev = IncidentEvidence(
         id=uuid4(),
-        incident_id=target_incident_id,
+        incident_id=target_incident.id,
         evidence_type="VOICE_NOTE",
         data_origin=DataOrigin.SYNTHETIC_TWIN.value,
         source_ref_id=str(file_id),
@@ -329,17 +517,54 @@ async def handle_voice_message(
         entity_id=str(ev.id),
         action="VOICE_NOTE_ATTACHED",
         details_jsonb={
-            "incident_id": str(target_incident_id),
+            "incident_id": str(target_incident.id),
             "duration_sec": duration_sec,
         },
     )
     await session.commit()
+    logger.info(
+        "Voice note attached: incident=%s evidence_id=%s chars=%d",
+        target_incident.incident_number,
+        ev.id,
+        len(transcript),
+    )
+
+    intent = detect_voice_intent(transcript, str(getattr(target_incident, "state", "")))
+    confirm_markup: dict[str, Any] | None = None
+    confirm_label: str | None = None
+    if intent is not None:
+        confirm = await _lookup_voice_confirm_markup(session, target_incident, intent)
+        if confirm is not None:
+            confirm_label, confirm_markup = confirm
+            logger.info(
+                "Voice-to-Confirm intent matched: incident=%s intent=%s",
+                target_incident.incident_number,
+                intent,
+            )
+
+    if confirm_markup is not None:
+        reply_text = (
+            f'Voice note logged on {target_incident.incident_number}: "{snippet}"\n\n'
+            "Safety gate: tap below to cryptographically confirm:"
+        )
+    else:
+        reply_text = f'Voice note logged on {target_incident.incident_number}: "{snippet}"'
+
+    await _safe_reply_voice(
+        tg_client,
+        chat_id,
+        reply_text,
+        reply_markup=confirm_markup,
+    )
     return {
         "ok": True,
         "attached": True,
         "evidence_id": str(ev.id),
-        "incident_id": str(target_incident_id),
+        "incident_id": str(target_incident.id),
+        "incident_number": target_incident.incident_number,
         "transcript": transcript,
+        "detected_intent": intent,
+        "confirmation_prompt": confirm_label,
     }
 
 

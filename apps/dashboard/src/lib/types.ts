@@ -121,6 +121,17 @@ export interface RobotItem {
   last_heartbeat_at: string | null;
 }
 
+export interface VoiceNoteItem {
+  id: string;
+  transcript: string;
+  duration_sec?: number | null;
+  telegram_user_id?: number | null;
+  source_ref_id?: string | null;
+  data_origin?: string;
+  captured_at: string;
+  created_at?: string;
+}
+
 export interface IncidentDetail {
   id: string;
   incident_number: string;
@@ -138,6 +149,7 @@ export interface IncidentDetail {
   recovery: RecoveryStatus | null;
   postmortem_available: boolean;
   evidence: IncidentEvidenceItem[];
+  voice_notes?: VoiceNoteItem[];
   work_orders: WorkOrderItem[];
   pending_approval: PendingApproval | null;
   inspection_reports?: InspectionReportItem[];

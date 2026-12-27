@@ -1,11 +1,20 @@
 "use client";
 
+import { AssetTreeRail } from "@/components/AssetTreeRail";
+import { CommandStrip } from "@/components/CommandStrip";
 import { FaultInjectionPanel } from "@/components/FaultInjectionPanel";
 import { IncidentsPanel } from "@/components/IncidentsPanel";
-import { PlantOverview } from "@/components/PlantOverview";
 import { PlantRoomMap } from "@/components/PlantRoomMap";
 import { PumpTrendChart } from "@/components/PumpTrendChart";
-import { getAssetTelemetry, getWsUrl, listAssets, listIncidents, listRobots } from "@/lib/api";
+import {
+  getAssetTelemetry,
+  getHealthLive,
+  getWsUrl,
+  listAssets,
+  listIncidents,
+  listRobots,
+  setRobotEstop,
+} from "@/lib/api";
 import type {
   AssetItem,
   IncidentDetail,
@@ -13,31 +22,39 @@ import type {
   RobotItem,
   TelemetryPoint,
 } from "@/lib/types";
-import { RefreshCw, Wifi, WifiOff } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 export default function DashboardPage() {
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [robots, setRobots] = useState<RobotItem[]>([]);
-  const [pumpSeries, setPumpSeries] = useState<TelemetryPoint[]>([]);
+  const [selectedAsset, setSelectedAsset] = useState<string>("CHW-PUMP-01");
+  const [selectedActor, setSelectedActor] = useState<string>("eng_anita");
+  const [faultDrawerOpen, setFaultDrawerOpen] = useState(false);
+  const [telemetrySeries, setTelemetrySeries] = useState<TelemetryPoint[]>([]);
   const [incidents, setIncidents] = useState<IncidentDetail[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState<string>("—");
+  const [aiMode, setAiMode] = useState<string>("OFF");
   const [apiError, setApiError] = useState<string | null>(null);
+  const [estopBusy, setEstopBusy] = useState(false);
+
+  const selectedAssetRef = useRef(selectedAsset);
+  selectedAssetRef.current = selectedAsset;
 
   const refreshAll = useCallback(async () => {
     try {
-      const [a, t, inc, rob] = await Promise.all([
+      const target = selectedAssetRef.current;
+      const [a, t, inc, rob, health] = await Promise.all([
         listAssets(),
-        getAssetTelemetry("CHW-PUMP-01", 180),
+        getAssetTelemetry(target, 180).catch(() => [] as TelemetryPoint[]),
         listIncidents(),
         listRobots().catch(() => [] as RobotItem[]),
+        getHealthLive().catch(() => null),
       ]);
       setAssets(a);
-      setPumpSeries(t);
+      setTelemetrySeries(t);
       setIncidents(inc);
       setRobots(rob);
-      setLastUpdated(new Date().toLocaleTimeString());
+      if (health?.ai_mode) setAiMode(health.ai_mode);
       setApiError(null);
     } catch (err) {
       setApiError(err instanceof Error ? err.message : "Failed to reach CareOps Core API");
@@ -51,6 +68,13 @@ export default function DashboardPage() {
     }, 5000);
     return () => clearInterval(poll);
   }, [refreshAll]);
+
+  // Refetch telemetry immediately when operator selects a different asset
+  useEffect(() => {
+    void getAssetTelemetry(selectedAsset, 180)
+      .then((t) => setTelemetrySeries(t))
+      .catch(() => setTelemetrySeries([]));
+  }, [selectedAsset]);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -73,21 +97,21 @@ export default function DashboardPage() {
           try {
             const msg = JSON.parse(evt.data) as LiveWsMessage;
             if (msg.type === "snapshot") {
-              setLastUpdated(new Date().toLocaleTimeString());
               if (msg.robots && msg.robots.length > 0) {
                 setRobots(msg.robots);
               }
-              const pump = msg.assets["CHW-PUMP-01"];
-              if (pump) {
-                setPumpSeries((prev) => {
-                  if (prev.some((p) => p.recorded_at === pump.recorded_at)) return prev;
+              const target = selectedAssetRef.current;
+              const live = msg.assets[target];
+              if (live) {
+                setTelemetrySeries((prev) => {
+                  if (prev.some((p) => p.recorded_at === live.recorded_at)) return prev;
                   return [
                     ...prev.slice(-59),
                     {
-                      recorded_at: pump.recorded_at,
-                      operating_state: pump.operating_state,
-                      vibration_rms_mms: pump.metrics.vibration_rms_mms,
-                      bearing_temp_c: pump.metrics.bearing_temp_c,
+                      recorded_at: live.recorded_at,
+                      operating_state: live.operating_state,
+                      vibration_rms_mms: live.metrics.vibration_rms_mms,
+                      bearing_temp_c: live.metrics.bearing_temp_c,
                     },
                   ];
                 });
@@ -110,50 +134,75 @@ export default function DashboardPage() {
     };
   }, []);
 
+  const rover = robots.find((r) => r.robot_code === "ROVER-01") ?? robots[0];
+
+  async function handleToggleEstop() {
+    if (!rover) return;
+    setEstopBusy(true);
+    try {
+      await setRobotEstop(rover.robot_code, !rover.e_stop_active);
+      void refreshAll();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : "Failed to toggle E-Stop");
+    } finally {
+      setEstopBusy(false);
+    }
+  }
+
   return (
-    <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-white">
-            CareOps <span className="font-normal text-slate-400">SRE Control Plane</span>
-          </h1>
-          <p className="text-xs text-slate-400">
-            Non-clinical MEP plant-room reliability · Zero-AI deterministic mode (`AI_MODE=OFF`)
-          </p>
-        </div>
-        <div className="flex items-center gap-3 font-mono text-xs">
-          <span
-            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
-              wsConnected
-                ? "border-emerald-700 bg-emerald-950/60 text-emerald-300"
-                : "border-amber-700 bg-amber-950/60 text-amber-300"
-            }`}
-          >
-            {wsConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-            {wsConnected ? "WS LIVE" : "POLLING"}
-          </span>
-          <span className="text-slate-500">Updated {lastUpdated}</span>
-          <button
-            onClick={() => void refreshAll()}
-            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh
-          </button>
-        </div>
-      </header>
+    <div className="flex min-h-screen flex-col bg-[#09090B] text-[#F4F4F5] lg:h-screen lg:overflow-hidden">
+      <CommandStrip
+        wsConnected={wsConnected}
+        aiMode={aiMode}
+        rover={rover}
+        estopBusy={estopBusy}
+        onToggleEstop={() => void handleToggleEstop()}
+        selectedActor={selectedActor}
+        onSelectActor={setSelectedActor}
+        onOpenFaultDrawer={() => setFaultDrawerOpen(true)}
+      />
 
       {apiError && (
-        <div className="rounded-lg border border-red-800 bg-red-950/40 px-4 py-2.5 text-xs text-red-200">
-          API Error: {apiError}
+        <div className="shrink-0 border-b border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-1 font-mono text-[11px] text-[#EF4444]">
+          API ERROR: {apiError}
         </div>
       )}
 
-      <PlantOverview assets={assets} />
-      <PlantRoomMap robots={robots} assets={assets} onRefresh={() => void refreshAll()} />
-      <PumpTrendChart points={pumpSeries} />
-      <IncidentsPanel incidents={incidents} onRefresh={() => void refreshAll()} />
-      <FaultInjectionPanel onTriggered={() => void refreshAll()} />
-    </main>
+      {/* 3-Pane Industrial Control Cockpit */}
+      <div className="flex flex-1 flex-col lg:min-h-0 lg:flex-row lg:overflow-hidden">
+        <AssetTreeRail
+          assets={assets}
+          selectedAsset={selectedAsset}
+          onSelectAsset={setSelectedAsset}
+        />
+
+        {/* Center primary stage: 58% CAD floorplan / 42% Precision oscilloscope */}
+        <main className="flex min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-hidden">
+          <div className="lg:h-[58%] lg:min-h-0">
+            <PlantRoomMap
+              robots={robots}
+              assets={assets}
+              selectedAsset={selectedAsset}
+              onSelectAsset={setSelectedAsset}
+            />
+          </div>
+          <div className="lg:h-[42%] lg:min-h-0">
+            <PumpTrendChart assetCode={selectedAsset} points={telemetrySeries} />
+          </div>
+        </main>
+
+        <IncidentsPanel
+          incidents={incidents}
+          selectedActor={selectedActor}
+          onRefresh={() => void refreshAll()}
+        />
+      </div>
+
+      <FaultInjectionPanel
+        open={faultDrawerOpen}
+        onClose={() => setFaultDrawerOpen(false)}
+        onTriggered={() => void refreshAll()}
+      />
+    </div>
   );
 }
-

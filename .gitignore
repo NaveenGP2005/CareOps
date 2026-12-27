@@ -46,3 +46,6 @@ Thumbs.db
 *.tfstate
 *.tfstate.*
 *.tfvars
+
+# Local agent skills
+.agents/

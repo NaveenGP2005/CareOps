@@ -6,7 +6,13 @@ from typing import Any
 from pydantic import ValidationError
 
 from apps.core.ai_investigator.schemas import ContextBundle, GroundingValidationResult
-from careops_schemas import AIInvestigationReport, InvestigationMode, RemediationActionType
+from careops_schemas import (
+    AIInvestigationReport,
+    InvestigationMode,
+    InvestigationPassType,
+    RecommendedNextStep,
+    RemediationActionType,
+)
 
 _PROHIBITED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\brm\s+-rf\b", re.IGNORECASE),
@@ -96,6 +102,25 @@ def validate_grounding(
     # (c) Allowlisted remediation action & prohibited command scan.
     if report.proposed_remediation.action_type not in set(RemediationActionType):
         errors.append(f"Prohibited action_type: {report.proposed_remediation.action_type}")
+
+    # (c2) Pass 2 physical-consistency guard: confirmed rover hotspot/acoustic fault MUST NOT
+    # be misclassified as fixed-sensor drift or routed to INSPECT_SENSOR_CALIBRATION.
+    if (
+        context.pass_type == InvestigationPassType.POST_INSPECTION
+        and context.inspection_report is not None
+    ):
+        ir_max_c = float(context.inspection_report.get("thermal_max_c", 0.0))
+        ac_score = float(context.inspection_report.get("acoustic_score", 0.0))
+        if (ir_max_c >= 70.0 or ac_score >= 0.70) and (
+            report.proposed_remediation.action_type
+            == RemediationActionType.INSPECT_SENSOR_CALIBRATION
+            or report.recommended_next_step == RecommendedNextStep.FLAG_SENSOR_DRIFT
+        ):
+            errors.append(
+                f"physical_evidence_contradiction: rover IR ({ir_max_c:.1f} C) / acoustic "
+                f"({ac_score:.2f}) confirms a real fault; cannot recommend "
+                "INSPECT_SENSOR_CALIBRATION or FLAG_SENSOR_DRIFT."
+            )
 
     combined_text = " ".join(
         [
