@@ -27,6 +27,7 @@ from apps.core.db.models import (
 )
 from careops_schemas import DataOrigin, IncidentState, OperatingState, QualityFlag, SensorReading
 
+pytestmark = pytest.mark.live_stack
 API_BASE = "http://127.0.0.1:8000"
 SIM_BASE = "http://127.0.0.1:8010"
 
@@ -240,11 +241,11 @@ async def test_m2_zero_ai_full_closed_loop(db_engine: AsyncEngine) -> None:
         close_mid = await client.post(f"{API_BASE}/api/v1/incidents/{inc_id}/close")
         assert close_mid.status_code == 409
 
-        # 8. Stream 12 clean recovery ticks (5s apart) via HTTP fallback -> CLOSED + postmortem.
+        # 8. Stream 13 clean recovery ticks (5s apart => genuine 60s span) -> CLOSED + postmortem.
         await client.post(f"{SIM_BASE}/faults/reset")
         rec_start = datetime.now(UTC) + timedelta(seconds=10)
         rec_batch = []
-        for idx in range(12):
+        for idx in range(13):
             ts = rec_start + timedelta(seconds=5 * idx)
             rec_batch.append(
                 SensorReading(

@@ -21,6 +21,7 @@ from apps.core.db.models import (
 )
 from careops_schemas import IncidentState
 
+pytestmark = pytest.mark.live_stack
 API_BASE = "http://127.0.0.1:8000"
 
 

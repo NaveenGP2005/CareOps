@@ -152,7 +152,7 @@ def test_inspection_report_requires_data_origin() -> None:
         "thermal_delta_c": 22.0,
         "thermal_anomaly_class": "NORMAL",
         "acoustic_anomaly_score": 0.14,
-        "acoustic_model_source": "DETERMINISTIC_SPECTRAL_FALLBACK_V1",
+        "acoustic_model_source": "DETERMINISTIC_SPECTRAL_FALLBACK",
         "leak_visual_detected": False,
     }
     valid = InspectionReport.model_validate(payload)

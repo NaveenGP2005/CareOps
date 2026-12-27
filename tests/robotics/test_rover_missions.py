@@ -2,6 +2,8 @@
 
 import json
 import math
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -130,6 +132,8 @@ def test_low_battery_and_estop_halt_motion_and_abort(tmp_path: Path) -> None:
     )
     assert res_low["completed"] is False
     assert "LOW_BATTERY" in str(res_low["abort_reason"])
+    assert res_low["final_status"] == "SAFE_HALTED"
+    assert ctrl.status == "SAFE_HALTED"
     assert velocities[-1] == (0.0, 0.0)
 
     ctrl.battery_pct = 90.0
@@ -149,4 +153,87 @@ def test_low_battery_and_estop_halt_motion_and_abort(tmp_path: Path) -> None:
     )
     assert res_estop["completed"] is False
     assert res_estop["abort_reason"] == "E_STOP_ACTIVE"
+    assert res_estop["final_status"] == "SAFE_HALTED"
+    assert ctrl.status == "SAFE_HALTED"
+
+
+def test_duplicate_task_deduplicated_and_busy_task_rejected(tmp_path: Path) -> None:
+    ctrl, _published, _ = _make_controller(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    exec_count = 0
+    exec_lock = threading.Lock()
+
+    def _slow_exec(cmd: dict, *, step_sleep_sec: float = 0.04) -> dict:  # noqa: ARG001
+        nonlocal exec_count
+        with exec_lock:
+            exec_count += 1
+        started.set()
+        release.wait(timeout=3.0)
+        with ctrl._lock:
+            ctrl.active_task = None
+            ctrl.status = "DOCKED"
+        return {"completed": True}
+
+    task_a = str(uuid4())
+    cmd_a = {
+        "command_type": "INSPECT",
+        "robot_task_id": task_a,
+        "incident_id": str(uuid4()),
+        "target_asset_id": "CHW-PUMP-01",
+        "waypoint": {"x": 4.2, "y": 2.1, "frame_id": "map"},
+    }
+    cmd_b = {
+        **cmd_a,
+        "robot_task_id": str(uuid4()),
+    }
+
+    with patch.object(ctrl, "execute_mission", side_effect=_slow_exec):
+        r1 = ctrl.handle_command(cmd_a, step_sleep_sec=0.0)
+        assert r1["accepted"] is True
+        assert started.wait(timeout=2.0)
+
+        # Duplicate QoS 1 redelivery of task_a -> deduplicated, no second thread
+        r_dup = ctrl.handle_command(cmd_a, step_sleep_sec=0.0)
+        assert r_dup["accepted"] is True
+        assert r_dup.get("deduplicated") is True
+
+        # Distinct task_b while task_a active -> explicitly rejected BUSY_MISSION_ACTIVE
+        r_busy = ctrl.handle_command(cmd_b, step_sleep_sec=0.0)
+        assert r_busy["accepted"] is False
+        assert r_busy["reason"] == "BUSY_MISSION_ACTIVE"
+
+        release.set()
+        time.sleep(0.1)
+
+    assert exec_count == 1
+
+
+def test_failed_return_to_dock_never_reports_docked(tmp_path: Path) -> None:
+    ctrl, published, _ = _make_controller(tmp_path)
+    # Place rover away from dock and block return doorway so return fails.
+    ctrl.x, ctrl.y = 15.0, 2.8
+    for y in (2.0, 2.7, 3.4, 4.1, 4.7):
+        ctrl.planner.add_dynamic_obstacle(12.0, y, radius_m=0.65)
+    mock_phys = {
+        "ambient_temp_c": 30.0,
+        "true_bearing_temp_c": 52.0,
+        "vibration_rms_mms": 1.15,
+        "leak_detected": False,
+    }
+    with patch("careops_bridge.artifacts.fetch_true_physical_state", return_value=mock_phys):
+        res = ctrl.execute_mission(
+            {
+                "command_type": "INSPECT",
+                "robot_task_id": str(uuid4()),
+                "incident_id": str(uuid4()),
+                "target_asset_id": "AHU-OT-01",
+                "waypoint": {"x": 15.0, "y": 2.8, "frame_id": "map"},
+            },
+            step_sleep_sec=0.0,
+        )
+    assert res["final_status"] == "RETURN_FAILED"
+    assert ctrl.status == "RETURN_FAILED"
+    assert ctrl.status != "DOCKED"
+    assert any(p[1].get("status") == "RETURN_FAILED" for p in published)
 

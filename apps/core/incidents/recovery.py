@@ -29,6 +29,8 @@ from careops_schemas import DataOrigin, IncidentState, QualityFlag
 RECOVERY_VIB_MAX_MMS = 2.00
 RECOVERY_TEMP_MAX_C = 60.0
 MAX_FAILED_WINDOWS = 3
+DEFAULT_MAX_SAMPLE_GAP_SEC = 15.0
+DEFAULT_MAX_STALENESS_SEC = 120.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,13 +47,23 @@ class RecoveryResult:
     window_required_sec: int
     required_good_readings: int
     consecutive_good_readings: int
+    elapsed_window_sec: float
+    window_started_at: datetime | None
     failed_window_count: int
+    missing_metric_count: int
+    gap_violations: int
+    stale: bool
+    rejection_reason: str | None
     should_revert: bool
     verified: bool
     vibration_rms_mms: float | None
     bearing_temp_c: float | None
     all_readings_good: bool
     evaluated_at: datetime
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
 def evaluate_recovery_samples(
@@ -63,43 +75,119 @@ def evaluate_recovery_samples(
     vib_max_mms: float = RECOVERY_VIB_MAX_MMS,
     temp_max_c: float = RECOVERY_TEMP_MAX_C,
     max_failed_windows: int = MAX_FAILED_WINDOWS,
+    maintenance_completed_at: datetime | None = None,
+    max_sample_gap_sec: float = DEFAULT_MAX_SAMPLE_GAP_SEC,
+    max_staleness_sec: float | None = DEFAULT_MAX_STALENESS_SEC,
+    now: datetime | None = None,
 ) -> RecoveryResult:
-    """Pure recovery-window evaluator (oldest -> newest ticks after human sign-off)."""
+    """Strict recovery-window evaluator requiring true elapsed span & complete metrics."""
+    eval_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    cutoff = _ensure_utc(maintenance_completed_at) if maintenance_completed_at is not None else None
+
     consecutive = 0
     failed_windows = 0
+    missing_metrics = 0
+    gap_violations = 0
+    window_start_ts: datetime | None = None
+    last_good_ts: datetime | None = None
     last_vib: float | None = None
     last_temp: float | None = None
     last_good = False
-    last_ts = datetime.now(UTC)
+    last_ts = eval_now
 
-    for tick in ticks:
-        last_ts = tick.recorded_at
+    for tick in sorted(ticks, key=lambda t: _ensure_utc(t.recorded_at)):
+        ts = _ensure_utc(tick.recorded_at)
+        if cutoff is not None and ts < cutoff:
+            # Ignore readings predating maintenance sign-off / completion.
+            continue
+
+        last_ts = ts
         last_vib = tick.vibration_rms_mms
         last_temp = tick.bearing_temp_c
-        vib_ok = tick.vibration_rms_mms is None or tick.vibration_rms_mms < vib_max_mms
-        temp_ok = tick.bearing_temp_c is None or tick.bearing_temp_c < temp_max_c
-        clean = tick.all_readings_good and vib_ok and temp_ok
-        last_good = clean
 
-        if clean:
-            consecutive += 1
-        else:
+        both_present = tick.vibration_rms_mms is not None and tick.bearing_temp_c is not None
+        if not both_present:
+            missing_metrics += 1
+            last_good = False
             if consecutive > 0:
                 failed_windows += 1
             consecutive = 0
+            window_start_ts = None
+            last_good_ts = None
+            continue
+
+        assert tick.vibration_rms_mms is not None and tick.bearing_temp_c is not None
+        vib_ok = tick.vibration_rms_mms < vib_max_mms
+        temp_ok = tick.bearing_temp_c < temp_max_c
+        clean = tick.all_readings_good and vib_ok and temp_ok
+        last_good = clean
+
+        if not clean:
+            if consecutive > 0:
+                failed_windows += 1
+            consecutive = 0
+            window_start_ts = None
+            last_good_ts = None
+            continue
+
+        if last_good_ts is not None and (ts - last_good_ts).total_seconds() > max_sample_gap_sec:
+            gap_violations += 1
+            failed_windows += 1
+            consecutive = 1
+            window_start_ts = ts
+            last_good_ts = ts
+            continue
+
+        if consecutive == 0:
+            window_start_ts = ts
+        consecutive += 1
+        last_good_ts = ts
+
+    elapsed_sec = (
+        max(0.0, (last_good_ts - window_start_ts).total_seconds())
+        if window_start_ts is not None and last_good_ts is not None
+        else 0.0
+    )
+    stale = False
+    if max_staleness_sec is not None and last_good_ts is not None:
+        # Readings slightly in the future (demo replay) are not stale; only old readings are.
+        age_sec = (eval_now - last_good_ts).total_seconds()
+        stale = age_sec > max_staleness_sec
 
     should_revert = failed_windows >= max_failed_windows
-    verified = (
-        bool(human_signoff_by)
-        and not should_revert
-        and consecutive >= required_good_readings
-    )
+    rejection_reason: str | None = None
+    if not human_signoff_by:
+        rejection_reason = "missing_human_signoff"
+    elif should_revert:
+        rejection_reason = "max_failed_windows_exceeded"
+    elif consecutive == 0:
+        rejection_reason = (
+            "missing_required_metrics" if missing_metrics > 0 else "no_clean_recovery_ticks"
+        )
+    elif stale:
+        rejection_reason = "recovery_telemetry_stale"
+    elif consecutive < required_good_readings:
+        rejection_reason = (
+            f"insufficient_clean_ticks ({consecutive}/{required_good_readings})"
+        )
+    elif elapsed_sec < float(window_required_sec):
+        rejection_reason = (
+            f"insufficient_elapsed_duration ({elapsed_sec:.1f}s < {window_required_sec}s)"
+        )
+
+    verified = rejection_reason is None
     return RecoveryResult(
         human_signoff_by=human_signoff_by,
         window_required_sec=window_required_sec,
         required_good_readings=required_good_readings,
         consecutive_good_readings=consecutive,
+        elapsed_window_sec=round(elapsed_sec, 2),
+        window_started_at=window_start_ts,
         failed_window_count=failed_windows,
+        missing_metric_count=missing_metrics,
+        gap_violations=gap_violations,
+        stale=stale,
+        rejection_reason=rejection_reason,
         should_revert=should_revert,
         verified=verified,
         vibration_rms_mms=last_vib,
@@ -160,12 +248,20 @@ def recovery_to_dict(res: RecoveryResult, *, incident_id: UUID, work_order_code:
         "data_origin": DataOrigin.SYNTHETIC_TWIN.value,
         "human_signoff_by": res.human_signoff_by,
         "window_required_sec": res.window_required_sec,
+        "elapsed_window_sec": res.elapsed_window_sec,
+        "window_started_at": (
+            res.window_started_at.astimezone(UTC).isoformat() if res.window_started_at else None
+        ),
         "consecutive_good_readings": res.consecutive_good_readings,
         "required_good_readings": res.required_good_readings,
-        "vibration_rms_mms": res.vibration_rms_mms if res.vibration_rms_mms is not None else 0.0,
-        "bearing_temp_c": res.bearing_temp_c if res.bearing_temp_c is not None else 0.0,
+        "vibration_rms_mms": res.vibration_rms_mms,
+        "bearing_temp_c": res.bearing_temp_c,
         "all_readings_good": res.all_readings_good,
         "failed_window_count": res.failed_window_count,
+        "missing_metric_count": res.missing_metric_count,
+        "gap_violations": res.gap_violations,
+        "stale": res.stale,
+        "rejection_reason": res.rejection_reason,
         "verified": res.verified,
         "should_revert": res.should_revert,
         "evaluated_at": res.evaluated_at.astimezone(UTC).isoformat(),
@@ -200,6 +296,9 @@ async def evaluate_incident_recovery(
         human_signoff_by=human_signoff_by,
         window_required_sec=settings.RECOVERY_WINDOW_SEC,
         required_good_readings=required_ticks,
+        maintenance_completed_at=since,
+        max_sample_gap_sec=settings.RECOVERY_MAX_GAP_SEC,
+        max_staleness_sec=settings.RECOVERY_MAX_STALENESS_SEC,
     )
     payload = recovery_to_dict(
         res, incident_id=incident.id, work_order_code=(wo.work_order_code if wo else "N/A")

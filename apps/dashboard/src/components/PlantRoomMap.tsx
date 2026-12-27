@@ -74,7 +74,9 @@ export function PlantRoomMap({
           <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
             <span
               className={`rounded border px-2 py-0.5 ${
-                rover.e_stop_active
+                rover.e_stop_active ||
+                rover.status === "RETURN_FAILED" ||
+                rover.status === "SAFE_HALTED"
                   ? "border-red-600 bg-red-950/70 text-red-200"
                   : rover.status === "OFFLINE"
                     ? "border-slate-600 bg-slate-900 text-slate-400"

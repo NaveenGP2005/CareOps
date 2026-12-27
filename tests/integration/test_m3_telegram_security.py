@@ -21,9 +21,11 @@ from apps.core.db.models import (
     DeadLetterEvent,
     Incident,
     IncidentEvidence,
+    InspectionReportRow,
     InventoryItem,
     MaintenanceAssignmentRow,
     OutboxEvent,
+    RobotTaskRow,
     VoiceUsageDaily,
 )
 from apps.core.outbox.expiry import expire_pending_approvals
@@ -96,6 +98,12 @@ async def _create_test_incident_and_token(
         await session.scalars(select(Incident.id).where(Incident.asset_id == asset.id))
     ).all()
     if old_ids:
+        await session.execute(
+            delete(InspectionReportRow).where(InspectionReportRow.incident_id.in_(old_ids))
+        )
+        await session.execute(
+            delete(RobotTaskRow).where(RobotTaskRow.incident_id.in_(old_ids))
+        )
         await session.execute(
             delete(MaintenanceAssignmentRow).where(
                 MaintenanceAssignmentRow.incident_id.in_(old_ids)
@@ -275,6 +283,7 @@ async def test_expired_approval_and_expiry_sweeper(db_engine: AsyncEngine) -> No
         assert any(e.payload_jsonb.get("incident_id") == str(inc.id) for e in esc_events)
 
 
+@pytest.mark.live_stack
 async def test_telegram_503_outbox_dlq_does_not_block_dashboard_approval(
     db_engine: AsyncEngine,
 ) -> None:

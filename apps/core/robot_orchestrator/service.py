@@ -220,16 +220,24 @@ async def handle_robot_status(
     if robot is None:
         return
 
-    if status_val == "OFFLINE" or status_val.startswith("TASK_ABORTED"):
-        if status_val == "OFFLINE":
-            robot.status = RobotStatus.OFFLINE.value
+    if (
+        status_val in ("OFFLINE", "RETURN_FAILED", "SAFE_HALTED")
+        or status_val.startswith("TASK_ABORTED")
+    ):
+        if status_val in ("OFFLINE", "RETURN_FAILED", "SAFE_HALTED"):
+            robot.status = status_val
+        action_name = (
+            f"ROVER_{status_val}"
+            if status_val in ("OFFLINE", "RETURN_FAILED", "SAFE_HALTED")
+            else "ROVER_TASK_ABORTED"
+        )
         await append_audit_event(
             session,
             actor_type="SYSTEM",
             actor_id="mqtt_status_monitor",
             entity_type="robot_fleet",
             entity_id=robot_code,
-            action="ROVER_OFFLINE" if status_val == "OFFLINE" else "ROVER_TASK_ABORTED",
+            action=action_name,
             details_jsonb={"status": status_val},
         )
         # Escalate any active task cleanly to AWAITING_APPROVAL so human takes over.

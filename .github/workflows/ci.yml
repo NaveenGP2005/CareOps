@@ -12,8 +12,8 @@ jobs:
   python-lint-and-unit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
@@ -29,14 +29,94 @@ jobs:
       - name: Unit tests
         run: pytest tests/unit
 
+  integration-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: careops
+          POSTGRES_USER: careops
+          POSTGRES_PASSWORD: ci_pg_password_ephemeral
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U careops -d careops"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CAREOPS_ENV: test
+      DATABASE_URL: postgresql+asyncpg://careops:ci_pg_password_ephemeral@127.0.0.1:5432/careops
+      DATABASE_RO_URL: postgresql+asyncpg://careops_ai_ro:ci_ro_password_ephemeral@127.0.0.1:5432/careops
+      POSTGRES_RO_PASSWORD: ci_ro_password_ephemeral
+      MQTT_HOST: 127.0.0.1
+      MQTT_PORT: "1883"
+      MQTT_USER: careops_core
+      MQTT_PASS: ci_core_mqtt_ephemeral
+      MQTT_SIM_USER: careops_sim
+      MQTT_SIM_PASS: ci_sim_mqtt_ephemeral
+      MQTT_ROVER_USER: careops_rover
+      MQTT_ROVER_PASS: ci_rover_mqtt_ephemeral
+      AI_MODE: "OFF"
+      TELEGRAM_ENABLED: "false"
+      VOICE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            packages/careops_schemas/pyproject.toml
+      - name: Start Mosquitto 2.x with repo ACLs
+        run: |
+          docker run -d --name ci-mosquitto \
+            -p 127.0.0.1:1883:1883 \
+            -e MQTT_USER="$MQTT_USER" \
+            -e MQTT_PASS="$MQTT_PASS" \
+            -e MQTT_SIM_USER="$MQTT_SIM_USER" \
+            -e MQTT_SIM_PASS="$MQTT_SIM_PASS" \
+            -e MQTT_ROVER_USER="$MQTT_ROVER_USER" \
+            -e MQTT_ROVER_PASS="$MQTT_ROVER_PASS" \
+            -v "$PWD/infrastructure/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro" \
+            -v "$PWD/infrastructure/mosquitto/acl.conf:/mosquitto/config/acl.conf:ro" \
+            -v "$PWD/infrastructure/mosquitto/docker-entrypoint.sh:/mosquitto/config/docker-entrypoint.sh:ro" \
+            --entrypoint /bin/sh \
+            eclipse-mosquitto:2 /mosquitto/config/docker-entrypoint.sh
+          for i in $(seq 1 15); do
+            if docker exec ci-mosquitto mosquitto_sub -h 127.0.0.1 -p 1883 -V mqttv5 \
+              -u "$MQTT_USER" -P "$MQTT_PASS" -t '$SYS/broker/uptime' -C 1 -W 2 >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-mosquitto
+          exit 1
+      - name: Install packages (editable)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./packages/careops_schemas -e ".[dev,ml]" python-dotenv
+      - name: Migrate and seed PostgreSQL 17 (idempotent)
+        run: |
+          alembic upgrade head
+          python -m apps.core.db.seed
+          python -m apps.core.db.seed
+      - name: Run DB, MQTT, security, and AI failover integration tests
+        run: pytest tests/integration -m "not live_stack" -v
+      - name: Stop Mosquitto
+        if: always()
+        run: docker rm -f ci-mosquitto || true
+
   dashboard-lint-and-build:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: apps/dashboard
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
@@ -46,20 +126,20 @@ jobs:
   compose-helm-terraform-checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify LF line endings
         run: |
-          python3 -c "from pathlib import Path; files=[Path('docker-compose.yml'), Path('Makefile'), *Path('infrastructure/docker').glob('Dockerfile.*'), *Path('infrastructure/docker').glob('*.sh'), *Path('infrastructure/mosquitto').glob('*.sh'), *Path('infrastructure/k8s/helm/careops/templates').glob('*.yaml')]; bad=[str(f) for f in files if b'\r\n' in f.read_bytes()]; assert not bad, f'CRLF found: {bad}'"
+          python3 -c "from pathlib import Path; files=[Path('docker-compose.yml'), Path('Makefile'), *Path('.github/workflows').glob('*.yml'), *Path('infrastructure/docker').glob('Dockerfile.*'), *Path('infrastructure/docker').glob('*.sh'), *Path('infrastructure/mosquitto').glob('*.sh'), *Path('infrastructure/k8s/helm/careops/templates').glob('*.yaml')]; bad=[str(f) for f in files if b'\r\n' in f.read_bytes()]; assert not bad, f'CRLF found: {bad}'"
       - name: Validate Docker Compose profiles
         run: |
           cp .env.example .env
           docker compose --profile core --profile robotics --profile obs config -q
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         with:
           version: "v3.16.4"
       - name: Helm lint
         run: helm lint infrastructure/k8s/helm/careops/
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.9.8"
       - name: Terraform fmt and validate

@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     APPROVAL_TTL_SEV1_SEC: int = Field(default=900, ge=60)
     APPROVAL_TTL_SEV2_SEC: int = Field(default=1800, ge=60)
     RECOVERY_WINDOW_SEC: int = Field(default=60, ge=1)
+    RECOVERY_MAX_GAP_SEC: float = Field(default=15.0, ge=1.0)
+    RECOVERY_MAX_STALENESS_SEC: float = Field(default=120.0, ge=1.0)
     SIMULATOR_BASE_URL: str | None = None
     DASHBOARD_HOST_PORT: int = Field(default=3000, ge=1, le=65535)
     CORS_ORIGINS: str = (

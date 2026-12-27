@@ -5,6 +5,7 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -68,29 +69,35 @@ class RoverMissionController:
         self.cancelled: bool = False
         self.amcl_covariance: float = 0.02
         self._lock = threading.Lock()
+        self._max_seen_tasks: int = 256
+        self._seen_task_ids: OrderedDict[str, None] = OrderedDict()
 
     def _emit_cmd_vel(self, vx: float, wz: float) -> None:
         self._cmd_vel_fn(clamp_linear_velocity(vx), wz)
 
     def telemetry_payload(self) -> dict[str, Any]:
-        return {
-            "schema_version": "1.0",
-            "data_origin": "SIMULATED_ROBOT",
-            "hospital_id": self.hospital_id,
-            "robot_code": self.robot_code,
-            "status": self.status,
-            "battery_pct": round(self.battery_pct, 2),
-            "e_stop_active": self.e_stop_active,
-            "nav2_state": self.nav2_state,
-            "pose": {
-                "x": round(self.x, 3),
-                "y": round(self.y, 3),
-                "yaw": round(self.yaw, 3),
-                "frame_id": "map",
-            },
-            "active_task_id": self.active_task.get("robot_task_id") if self.active_task else None,
-            "recorded_at": datetime.now(UTC).isoformat(),
-        }
+        with self._lock:
+            active_id = (
+                self.active_task.get("robot_task_id") if self.active_task else None
+            )
+            return {
+                "schema_version": "1.0",
+                "data_origin": "SIMULATED_ROBOT",
+                "hospital_id": self.hospital_id,
+                "robot_code": self.robot_code,
+                "status": self.status,
+                "battery_pct": round(self.battery_pct, 2),
+                "e_stop_active": self.e_stop_active,
+                "nav2_state": self.nav2_state,
+                "pose": {
+                    "x": round(self.x, 3),
+                    "y": round(self.y, 3),
+                    "yaw": round(self.yaw, 3),
+                    "frame_id": "map",
+                },
+                "active_task_id": active_id,
+                "recorded_at": datetime.now(UTC).isoformat(),
+            }
 
     def publish_telemetry(self) -> None:
         topic = f"careops/v1/{self.hospital_id}/robots/{self.robot_code}/telemetry"
@@ -123,42 +130,74 @@ class RoverMissionController:
         d = self.geofence.dock
         return math.hypot(self.x - float(d["x"]), self.y - float(d["y"])) <= 0.25
 
-    def handle_command(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        """Handle command envelope (`INSPECT`, `CANCEL`, `E_STOP`)."""
+    def handle_command(
+        self,
+        cmd: dict[str, Any],
+        *,
+        step_sleep_sec: float = 0.04,
+    ) -> dict[str, Any]:
+        """Handle command envelope (`INSPECT`, `CANCEL`, `E_STOP`) with strict concurrency guard."""
         ctype = str(cmd.get("command_type", "INSPECT")).upper()
         if ctype == "E_STOP":
             self.set_estop(bool(cmd.get("active", True)))
             return {"accepted": True, "command_type": "E_STOP"}
         if ctype == "CANCEL":
-            self.cancelled = True
-            self._emit_cmd_vel(0.0, 0.0)
+            with self._lock:
+                self.cancelled = True
+                self._emit_cmd_vel(0.0, 0.0)
             return {"accepted": True, "command_type": "CANCEL"}
 
         wp = cmd.get("waypoint") or {}
         gx = float(wp.get("x", -999.0))
         gy = float(wp.get("y", -999.0))
         frame_id = str(wp.get("frame_id", "map"))
+        task_id = str(cmd.get("robot_task_id") or "").strip()
 
         allowed, reason = self.geofence.check_waypoint(x=gx, y=gy, frame_id=frame_id)
         if not allowed:
-            self.nav2_state = "GEOFENCE_REJECTED"
+            with self._lock:
+                self.nav2_state = "GEOFENCE_REJECTED"
             self.publish_status("GEOFENCE_REJECTED")
             return {"accepted": False, "reason": reason}
 
-        safety = evaluate_safety(
-            battery_pct=self.battery_pct,
-            e_stop_active=self.e_stop_active,
-            amcl_covariance=self.amcl_covariance,
-            low_battery_abort_pct=self.geofence.low_battery_abort_pct,
-        )
-        if not safety.ok:
-            return {"accepted": False, "reason": safety.abort_reason}
+        with self._lock:
+            if task_id and task_id in self._seen_task_ids:
+                return {
+                    "accepted": True,
+                    "deduplicated": True,
+                    "command_type": "INSPECT",
+                    "robot_task_id": task_id,
+                }
+            if self.active_task is not None:
+                return {
+                    "accepted": False,
+                    "reason": "BUSY_MISSION_ACTIVE",
+                    "active_task_id": self.active_task.get("robot_task_id"),
+                }
 
-        self.cancelled = False
-        self.active_task = cmd
+            safety = evaluate_safety(
+                battery_pct=self.battery_pct,
+                e_stop_active=self.e_stop_active,
+                amcl_covariance=self.amcl_covariance,
+                low_battery_abort_pct=self.geofence.low_battery_abort_pct,
+            )
+            if not safety.ok:
+                return {"accepted": False, "reason": safety.abort_reason}
+
+            if task_id:
+                self._seen_task_ids[task_id] = None
+                while len(self._seen_task_ids) > self._max_seen_tasks:
+                    self._seen_task_ids.popitem(last=False)
+
+            self.cancelled = False
+            self.active_task = cmd
+            self.status = "NAVIGATING"
+            self.nav2_state = "FOLLOWING_PATH"
+
         threading.Thread(
             target=self.execute_mission,
             args=(cmd,),
+            kwargs={"step_sleep_sec": step_sleep_sec},
             daemon=True,
         ).start()
         return {"accepted": True, "command_type": "INSPECT", "zone": reason}
@@ -166,87 +205,153 @@ class RoverMissionController:
     def _navigate_to(self, goal: tuple[float, float], *, step_sleep_sec: float = 0.08) -> (
         tuple[bool, float, str | None]
     ):
-        path = self.planner.plan((self.x, self.y), goal)
+        with self._lock:
+            start = (self.x, self.y)
+        path = self.planner.plan(start, goal)
         if path is None:
             self._emit_cmd_vel(0.0, 0.0)
-            return False, math.hypot(goal[0] - self.x, goal[1] - self.y), "CORRIDOR_BLOCKED"
+            with self._lock:
+                err = math.hypot(goal[0] - self.x, goal[1] - self.y)
+            return False, err, "CORRIDOR_BLOCKED"
 
         for wx, wy in path:
-            safety = evaluate_safety(
-                battery_pct=self.battery_pct,
-                e_stop_active=self.e_stop_active,
-                cancelled=self.cancelled,
-                amcl_covariance=self.amcl_covariance,
-                low_battery_abort_pct=self.geofence.low_battery_abort_pct,
-            )
-            if not safety.ok:
-                self._emit_cmd_vel(0.0, 0.0)
-                return False, math.hypot(goal[0] - self.x, goal[1] - self.y), safety.abort_reason
+            with self._lock:
+                safety = evaluate_safety(
+                    battery_pct=self.battery_pct,
+                    e_stop_active=self.e_stop_active,
+                    cancelled=self.cancelled,
+                    amcl_covariance=self.amcl_covariance,
+                    low_battery_abort_pct=self.geofence.low_battery_abort_pct,
+                )
+                if not safety.ok:
+                    self._emit_cmd_vel(0.0, 0.0)
+                    err = math.hypot(goal[0] - self.x, goal[1] - self.y)
+                    return False, err, safety.abort_reason
 
-            dx, dy = wx - self.x, wy - self.y
-            dist = math.hypot(dx, dy)
-            if dist > 1e-4:
-                self.yaw = math.atan2(dy, dx)
-                self._emit_cmd_vel(min(0.45, dist / 0.4), 0.0)
-            self.x, self.y = wx, wy
-            self.battery_pct = max(0.0, self.battery_pct - 0.05)
+                dx, dy = wx - self.x, wy - self.y
+                dist = math.hypot(dx, dy)
+                if dist > 1e-4:
+                    self.yaw = math.atan2(dy, dx)
+                    self._emit_cmd_vel(min(0.45, dist / 0.4), 0.0)
+                self.x, self.y = wx, wy
+                self.battery_pct = max(0.0, self.battery_pct - 0.05)
             if step_sleep_sec > 0:
                 time.sleep(step_sleep_sec)
 
         self._emit_cmd_vel(0.0, 0.0)
-        pose_err = math.hypot(goal[0] - self.x, goal[1] - self.y)
+        with self._lock:
+            pose_err = math.hypot(goal[0] - self.x, goal[1] - self.y)
         return True, pose_err, None
 
+    def _return_to_dock_and_finalize(
+        self,
+        *,
+        step_sleep_sec: float,
+        abort_reason: str | None = None,
+    ) -> str:
+        """Attempt return to dock and NEVER report `DOCKED` unless arrival is verified."""
+        with self._lock:
+            estop_now = self.e_stop_active
+            dock = (float(self.geofence.dock["x"]), float(self.geofence.dock["y"]))
+
+        if estop_now:
+            self._emit_cmd_vel(0.0, 0.0)
+            with self._lock:
+                self.status = "SAFE_HALTED"
+                self.nav2_state = f"SAFE_HALTED:{abort_reason or 'E_STOP_ACTIVE'}"
+                final_status = self.status
+            self.publish_status(final_status)
+            return final_status
+
+        with self._lock:
+            self.status = "RETURNING_TO_DOCK"
+            self.nav2_state = (
+                f"RETURNING_AFTER_ABORT:{abort_reason}"
+                if abort_reason
+                else "RETURNING_TO_DOCK"
+            )
+        self.publish_telemetry()
+
+        ret_ok, ret_err, ret_abort = self._navigate_to(dock, step_sleep_sec=step_sleep_sec)
+        with self._lock:
+            at_dock = self._at_dock()
+            if ret_ok and at_dock:
+                self.status = "DOCKED"
+                self.nav2_state = "IDLE"
+            elif ret_abort in ("E_STOP_ACTIVE", "LOCALIZATION_LOSS", "CANCELLED") or (
+                ret_abort is not None and ret_abort.startswith("LOW_BATTERY")
+            ):
+                self.status = "SAFE_HALTED"
+                self.nav2_state = f"SAFE_HALTED:{ret_abort}"
+            else:
+                self.status = "RETURN_FAILED"
+                detail = ret_abort or f"DOCK_POSE_ERROR:{ret_err:.2f}m"
+                self.nav2_state = f"RETURN_FAILED:{detail}"
+            final_status = self.status
+
+        if final_status in ("RETURN_FAILED", "SAFE_HALTED"):
+            self.publish_status(final_status)
+        return final_status
+
     def execute_mission(self, cmd: dict[str, Any], *, step_sleep_sec: float = 0.04) -> dict:
-        """Undock -> Navigate -> Inspect & Publish Report -> Return to Charging Dock."""
+        """Undock -> Navigate -> Inspect & Publish Report -> Verified Return to Dock."""
         wp = cmd["waypoint"]
         goal = (float(wp["x"]), float(wp["y"]))
-        self.status = "NAVIGATING"
-        self.nav2_state = "FOLLOWING_PATH"
-        self.publish_telemetry()
-
-        ok, pose_err, abort_reason = self._navigate_to(goal, step_sleep_sec=step_sleep_sec)
-        if not ok:
-            self.status = "E_STOP" if self.e_stop_active else "RETURNING_TO_DOCK"
-            self.nav2_state = f"ABORTED:{abort_reason}"
-            self.publish_status(f"TASK_ABORTED:{abort_reason}")
-            if not self.e_stop_active:
-                dock = (float(self.geofence.dock["x"]), float(self.geofence.dock["y"]))
-                self._navigate_to(dock, step_sleep_sec=0.0)
-                self.status = "DOCKED"
-            self.active_task = None
+        task_id = str(cmd.get("robot_task_id") or "").strip()
+        try:
+            with self._lock:
+                self.active_task = cmd
+                if task_id and task_id not in self._seen_task_ids:
+                    self._seen_task_ids[task_id] = None
+                    while len(self._seen_task_ids) > self._max_seen_tasks:
+                        self._seen_task_ids.popitem(last=False)
+                self.status = "NAVIGATING"
+                self.nav2_state = "FOLLOWING_PATH"
             self.publish_telemetry()
-            return {"completed": False, "abort_reason": abort_reason}
 
-        # Reached inspection waypoint within pose tolerance -> capture evidence
-        self.status = "INSPECTING"
-        self.nav2_state = "CAPTURING_EVIDENCE"
-        self.publish_telemetry()
+            ok, pose_err, abort_reason = self._navigate_to(goal, step_sleep_sec=step_sleep_sec)
+            if not ok:
+                self.publish_status(f"TASK_ABORTED:{abort_reason}")
+                final_status = self._return_to_dock_and_finalize(
+                    step_sleep_sec=0.0,
+                    abort_reason=abort_reason,
+                )
+                return {
+                    "completed": False,
+                    "abort_reason": abort_reason,
+                    "final_status": final_status,
+                }
 
-        report = build_inspection_report(
-            incident_id=str(cmd["incident_id"]),
-            robot_task_id=str(cmd["robot_task_id"]),
-            target_asset_id=str(cmd["target_asset_id"]),
-            pose_error_m=pose_err,
-            simulator_base_url=self.simulator_base_url,
-            artifact_root=self.artifact_root,
-        )
-        # Strip internal helper key before publishing strict canonical payload over MQTT
-        report.pop("_local_files", None)
-        report_topic = f"careops/v1/{self.hospital_id}/robots/{self.robot_code}/reports"
-        self._publish_fn(report_topic, report, qos=1, retain=False)
+            # Reached inspection waypoint within pose tolerance -> capture evidence
+            with self._lock:
+                self.status = "INSPECTING"
+                self.nav2_state = "CAPTURING_EVIDENCE"
+            self.publish_telemetry()
 
-        # Autonomously return to charging dock
-        self.status = "RETURNING_TO_DOCK"
-        self.nav2_state = "RETURNING_TO_DOCK"
-        self.publish_telemetry()
-        dock = (float(self.geofence.dock["x"]), float(self.geofence.dock["y"]))
-        self._navigate_to(dock, step_sleep_sec=step_sleep_sec)
-        self.status = "DOCKED" if self._at_dock() else "IDLE"
-        self.nav2_state = "IDLE"
-        self.active_task = None
-        self.publish_telemetry()
-        return {"completed": True, "report": report, "pose_error_m": pose_err}
+            report = build_inspection_report(
+                incident_id=str(cmd["incident_id"]),
+                robot_task_id=str(cmd["robot_task_id"]),
+                target_asset_id=str(cmd["target_asset_id"]),
+                pose_error_m=pose_err,
+                simulator_base_url=self.simulator_base_url,
+                artifact_root=self.artifact_root,
+            )
+            # Strip internal helper key before publishing strict canonical payload over MQTT
+            report.pop("_local_files", None)
+            report_topic = f"careops/v1/{self.hospital_id}/robots/{self.robot_code}/reports"
+            self._publish_fn(report_topic, report, qos=1, retain=False)
+
+            final_status = self._return_to_dock_and_finalize(step_sleep_sec=step_sleep_sec)
+            return {
+                "completed": True,
+                "report": report,
+                "pose_error_m": pose_err,
+                "final_status": final_status,
+            }
+        finally:
+            with self._lock:
+                self.active_task = None
+            self.publish_telemetry()
 
 
 class CareOpsBridgeNode(Node):  # type: ignore[misc]

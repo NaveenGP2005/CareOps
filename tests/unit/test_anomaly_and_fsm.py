@@ -149,9 +149,16 @@ def test_incident_state_machine_exhaustively() -> None:
         assert ALLOWED_TRANSITIONS[terminal] == frozenset()
 
 
-def _tick(idx: int, vib: float, temp: float, good: bool = True) -> RecoveryTick:
+def _tick(
+    idx: int,
+    vib: float | None,
+    temp: float | None,
+    good: bool = True,
+    *,
+    step_sec: int = 5,
+) -> RecoveryTick:
     return RecoveryTick(
-        recorded_at=_T0 + timedelta(seconds=5 * idx),
+        recorded_at=_T0 + timedelta(seconds=step_sec * idx),
         vibration_rms_mms=vib,
         bearing_temp_c=temp,
         all_readings_good=good,
@@ -159,18 +166,50 @@ def _tick(idx: int, vib: float, temp: float, good: bool = True) -> RecoveryTick:
 
 
 def test_recovery_gate_blocks_premature_resets_and_reverts_after_3_windows() -> None:
+    eval_now = _T0 + timedelta(seconds=65)
+
     # 11 clean ticks (short of 12) -> blocked
     short = [_tick(i, 1.2, 52.0) for i in range(11)]
-    r_short = evaluate_recovery_samples(short, human_signoff_by="eng_anita")
+    r_short = evaluate_recovery_samples(short, human_signoff_by="eng_anita", now=eval_now)
     assert r_short.verified is False
     assert r_short.consecutive_good_readings == 11
 
-    # 12 clean ticks without human sign-off -> blocked
+    # 12 clean ticks over 12s (step=1s -> elapsed=11s < 60s) -> REJECT
+    fast_12 = [_tick(i, 1.2, 52.0, step_sec=1) for i in range(12)]
+    r_fast = evaluate_recovery_samples(fast_12, human_signoff_by="eng_anita", now=eval_now)
+    assert r_fast.verified is False
+    assert r_fast.elapsed_window_sec == 11.0
+    assert "elapsed" in str(r_fast.rejection_reason)
+
+    # 12 clean ticks at 5s cadence span 55s (< 60s) -> REJECT
+    fifty_five = [_tick(i, 1.2, 52.0, step_sec=5) for i in range(12)]
+    r_55 = evaluate_recovery_samples(fifty_five, human_signoff_by="eng_anita", now=eval_now)
+    assert r_55.verified is False
+    assert r_55.elapsed_window_sec == 55.0
+
+    # 13 clean ticks spanning 60s without human sign-off -> REJECT
     r_no_signoff = evaluate_recovery_samples(
-        [_tick(i, 1.2, 52.0) for i in range(12)],
+        [_tick(i, 1.2, 52.0) for i in range(13)],
         human_signoff_by=None,
+        now=eval_now,
     )
     assert r_no_signoff.verified is False
+    assert r_no_signoff.rejection_reason == "missing_human_signoff"
+
+    # 13 readings spanning 60s with 1 missing vibration or temp metric -> REJECT
+    missing_vib = [_tick(i, 1.2, 52.0) for i in range(13)]
+    missing_vib[6] = _tick(6, None, 52.0)
+    r_mvib = evaluate_recovery_samples(missing_vib, human_signoff_by="eng_anita", now=eval_now)
+    assert r_mvib.verified is False
+    assert r_mvib.missing_metric_count == 1
+    assert r_mvib.consecutive_good_readings == 6
+
+    missing_temp = [_tick(i, 1.2, 52.0) for i in range(13)]
+    missing_temp[10] = _tick(10, 1.2, None)
+    r_mtemp = evaluate_recovery_samples(missing_temp, human_signoff_by="eng_anita", now=eval_now)
+    assert r_mtemp.verified is False
+    assert r_mtemp.missing_metric_count == 1
+    assert r_mtemp.consecutive_good_readings == 2
 
     # Mid-window spike resets counter to 0 (then 3 clean ticks after spike)
     spike_seq = (
@@ -178,7 +217,7 @@ def test_recovery_gate_blocks_premature_resets_and_reverts_after_3_windows() -> 
         + [_tick(5, 2.4, 54.0)]
         + [_tick(i, 1.2, 52.0) for i in range(6, 9)]
     )
-    r_spike = evaluate_recovery_samples(spike_seq, human_signoff_by="eng_anita")
+    r_spike = evaluate_recovery_samples(spike_seq, human_signoff_by="eng_anita", now=eval_now)
     assert r_spike.verified is False
     assert r_spike.consecutive_good_readings == 3
     assert r_spike.failed_window_count == 1
@@ -192,17 +231,61 @@ def test_recovery_gate_blocks_premature_resets_and_reverts_after_3_windows() -> 
         _tick(4, 1.2, 52.0),
         _tick(5, 1.2, 52.0, good=False),
     ]
-    r_revert = evaluate_recovery_samples(three_fails, human_signoff_by="eng_anita")
+    r_revert = evaluate_recovery_samples(three_fails, human_signoff_by="eng_anita", now=eval_now)
     assert r_revert.failed_window_count == 3
     assert r_revert.should_revert is True
     assert r_revert.verified is False
 
-    # 12 consecutive clean ticks + human sign-off -> verified=True
-    r_ok = evaluate_recovery_samples(
-        [_tick(i, 1.18, 51.5) for i in range(12)],
+    # Gap > max_sample_gap_sec (15s) breaks continuity -> REJECT
+    gapped = [_tick(i, 1.2, 52.0) for i in range(6)] + [
+        RecoveryTick(
+            recorded_at=_T0 + timedelta(seconds=5 * 5 + 25 + 5 * j),
+            vibration_rms_mms=1.2,
+            bearing_temp_c=52.0,
+            all_readings_good=True,
+        )
+        for j in range(7)
+    ]
+    r_gap = evaluate_recovery_samples(
+        gapped,
         human_signoff_by="eng_anita",
+        max_sample_gap_sec=15.0,
+        now=_T0 + timedelta(seconds=90),
+    )
+    assert r_gap.verified is False
+    assert r_gap.gap_violations == 1
+
+    # Readings older than max_staleness_sec -> REJECT
+    r_stale = evaluate_recovery_samples(
+        [_tick(i, 1.18, 51.5) for i in range(13)],
+        human_signoff_by="eng_anita",
+        max_staleness_sec=60.0,
+        now=_T0 + timedelta(seconds=300),
+    )
+    assert r_stale.verified is False
+    assert r_stale.stale is True
+    assert r_stale.rejection_reason == "recovery_telemetry_stale"
+
+    # Readings predating maintenance_completed_at are ignored -> REJECT
+    r_pre = evaluate_recovery_samples(
+        [_tick(i, 1.18, 51.5) for i in range(13)],
+        human_signoff_by="eng_anita",
+        maintenance_completed_at=_T0 + timedelta(seconds=20),
+        now=eval_now,
+    )
+    assert r_pre.verified is False
+    assert r_pre.elapsed_window_sec == 40.0
+
+    # 13 consecutive clean ticks spanning exactly 60s + human sign-off -> ACCEPT
+    r_ok = evaluate_recovery_samples(
+        [_tick(i, 1.18, 51.5) for i in range(13)],
+        human_signoff_by="eng_anita",
+        maintenance_completed_at=_T0 - timedelta(seconds=1),
+        now=eval_now,
     )
     assert r_ok.verified is True
-    assert r_ok.consecutive_good_readings == 12
+    assert r_ok.consecutive_good_readings == 13
+    assert r_ok.elapsed_window_sec == 60.0
     assert r_ok.should_revert is False
+    assert r_ok.rejection_reason is None
 

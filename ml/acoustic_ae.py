@@ -57,6 +57,10 @@ class AcousticAnomalyScorer:
         self._std: np.ndarray | None = None
         self._error_scale: float = 1.0
 
+    @property
+    def pca_model(self) -> Any | None:
+        return self._pca
+
     def fit(self, normal_waveforms: list[np.ndarray], sample_rate: int = 16000) -> None:
         from sklearn.decomposition import PCA
 
@@ -81,19 +85,19 @@ class AcousticAnomalyScorer:
         data_origin: DataOrigin = DataOrigin.SIMULATED_ROBOT,
     ) -> dict[str, Any]:
         feats = extract_spectral_features(waveform, sample_rate=sample_rate)
-        if self._pca is not None and self._mean is not None and self._std is not None:
+        if self.pca_model is not None and self._mean is not None and self._std is not None:
             norm = ((feats - self._mean) / self._std).reshape(1, -1)
-            recon = self._pca.inverse_transform(self._pca.transform(norm))
+            recon = self.pca_model.inverse_transform(self.pca_model.transform(norm))
             raw_err = float(np.mean((norm - recon) ** 2))
             score = 1.0 - math.exp(-raw_err / max(self._error_scale, 1e-4))
-            model_source = "MIMII_PUMP_PCA_AE_V1"
+            model_source = "MIMII_PUMP_6DB_AE_V1"
         else:
             # Deterministic spectral high-frequency energy ratio fallback (no training data needed).
             total = float(np.sum(feats)) + 1e-6
             high_band = float(np.sum(feats[len(feats) // 2 :]))
             ratio = high_band / total
             score = max(0.0, min(1.0, (ratio - 0.25) / 0.55))
-            model_source = "DETERMINISTIC_SPECTRAL_FALLBACK_V1"
+            model_source = "DETERMINISTIC_SPECTRAL_FALLBACK"
 
         score = round(max(0.0, min(1.0, score)), 4)
         return {

@@ -18,6 +18,7 @@ from apps.core.db.models import DeadLetterEvent, Sensor, SensorReadingRow
 from careops_schemas import DataOrigin, OperatingState, QualityFlag, SensorReading, telemetry_topic
 from simulation.sensor_simulator.models import FaultProfile
 
+pytestmark = pytest.mark.live_stack
 API_BASE = "http://127.0.0.1:8000"
 SIM_BASE = "http://127.0.0.1:8010"
 

@@ -28,7 +28,8 @@ def test_acoustic_scorer_fallback_and_fitted_pca() -> None:
     res_fb = fallback_scorer.score_waveform(faulty, sample_rate=sr)
     assert 0.0 <= res_fb["acoustic_anomaly_score"] <= 1.0
     assert res_fb["data_origin"] == DataOrigin.SIMULATED_ROBOT.value
-    assert res_fb["model_source"] == "DETERMINISTIC_SPECTRAL_FALLBACK_V1"
+    assert fallback_scorer.pca_model is None
+    assert res_fb["model_source"] == "DETERMINISTIC_SPECTRAL_FALLBACK"
 
     # Fitted PCA scorer separates faulty high-freq spike from nominal baseline
     fitted = AcousticAnomalyScorer(n_components=2)
@@ -39,6 +40,9 @@ def test_acoustic_scorer_fallback_and_fitted_pca() -> None:
     s_fault = fitted.score_waveform(
         faulty, sample_rate=sr, data_origin=DataOrigin.PUBLIC_BENCHMARK
     )
+    assert fitted.pca_model is not None
+    assert s_norm["model_source"] == "MIMII_PUMP_6DB_AE_V1"
+    assert s_fault["model_source"] == "MIMII_PUMP_6DB_AE_V1"
     assert s_norm["data_origin"] == DataOrigin.PUBLIC_BENCHMARK.value
     assert s_fault["acoustic_anomaly_score"] > s_norm["acoustic_anomaly_score"]
 

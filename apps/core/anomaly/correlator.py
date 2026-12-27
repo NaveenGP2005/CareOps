@@ -1,8 +1,10 @@
 """Alert correlation & deduplicated incident creation backed by PG partial unique index."""
 
+import logging
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,22 +25,26 @@ from apps.core.db.models import (
     Sensor,
     SensorReadingRow,
 )
+from apps.core.incidents.investigation import investigate_and_persist
 from apps.core.incidents.state_machine import transition_incident
 from apps.core.policy.engine import build_deterministic_triage, mint_approval_token
 from apps.core.robot_orchestrator.service import try_dispatch_for_incident
 from careops_schemas import (
     DataOrigin,
     IncidentState,
+    InvestigationPassType,
     OperatingState,
     QualityFlag,
+    RecommendedNextStep,
     Severity,
 )
 
+logger = logging.getLogger("careops.anomaly.correlator")
 CORRELATION_WINDOW_SEC = 120
 _TERMINAL_TUPLE = tuple(s.strip(" '") for s in TERMINAL_INCIDENT_STATES_SQL.split(","))
 
 
-async def advance_incident_zero_ai(
+async def advance_incident_pipeline(
     session: AsyncSession,
     *,
     incident: Incident,
@@ -46,8 +52,10 @@ async def advance_incident_zero_ai(
     rule_ids: list[str],
     summary_hint: str | None,
     settings: Settings,
+    transport: httpx.AsyncBaseTransport | None = None,
+    ro_session: AsyncSession | None = None,
 ) -> Incident:
-    """In `AI_MODE=OFF`, deterministically advance DETECTED → TRIAGING → AWAITING_APPROVAL."""
+    """Advance DETECTED -> TRIAGING -> DISPATCHING_ROVER/AWAITING_APPROVAL across all AI modes."""
     triage = build_deterministic_triage(
         asset_code=asset_code,
         severity=incident.severity,
@@ -60,16 +68,54 @@ async def advance_incident_zero_ai(
         expected_version=incident.version,
         to_state=IncidentState.TRIAGING,
         actor_type="SYSTEM",
-        actor_id="rule_tree_triage",
-        details={"mode": "AI_MODE=OFF", "rule_ids": rule_ids},
+        actor_id="rule_tree_triage" if settings.AI_MODE == "OFF" else "ai_triage_pipeline",
+        details={"mode": settings.AI_MODE, "rule_ids": rule_ids},
         extra_updates={"ai_summary_jsonb": triage},
     )
+
+    recommended_step = triage.get("recommended_next_step")
+    if settings.AI_MODE != "OFF":
+        # Commit TRIAGING + evidence so Node 1's strictly read-only `careops_ai_ro` session
+        # can see the incident and its correlated evidence before calling the LLM chain.
+        await session.commit()
+        try:
+            report, _meta = await investigate_and_persist(
+                session,
+                incident_id=incident.id,
+                pass_type=InvestigationPassType.INITIAL,
+                settings=settings,
+                force_deterministic=False,
+                transport=transport,
+                ro_session=ro_session,
+            )
+            recommended_step = report.recommended_next_step.value
+            incident = await session.get(Incident, incident.id, with_for_update=True)
+            assert incident is not None
+            triage = dict(incident.ai_summary_jsonb or triage)
+            triage.setdefault(
+                "required_role",
+                "DUTY_ENGINEER" if incident.severity in ("SEV-1", "SEV-2") else "TECHNICIAN",
+            )
+        except Exception as exc:
+            logger.warning(
+                "AI investigation failed for %s (%s); keeping deterministic fallback triage.",
+                incident.incident_number,
+                exc,
+            )
+            incident = await session.get(Incident, incident.id, with_for_update=True)
+            assert incident is not None
+            triage = dict(incident.ai_summary_jsonb or triage)
+
     # Dual-profile closed-loop: when ROVER-01 is online (robotics profile active) AND the
-    # incident matches inspection-worthy mechanical/thermal rules, dispatch rover first.
-    # Otherwise (core-only profile), fall seamlessly through to AWAITING_APPROVAL.
+    # incident warrants inspection, dispatch rover first. Otherwise fall through cleanly
+    # to AWAITING_APPROVAL so incidents NEVER stall in DETECTED or TRIAGING.
     rules_upper = " ".join(rule_ids).upper()
-    wants_rover = asset_code.startswith("CHW-PUMP") and (
+    pump_worthy = asset_code.startswith("CHW-PUMP") and (
         "THERMAL" in rules_upper or "VIB" in rules_upper or "ISO" in rules_upper
+    )
+    wants_rover = (
+        recommended_step == RecommendedNextStep.RECOMMEND_ROVER_INSPECTION.value
+        or (settings.AI_MODE == "OFF" and pump_worthy)
     )
     if wants_rover:
         asset = await session.get(Asset, incident.asset_id)
@@ -82,6 +128,7 @@ async def advance_incident_zero_ai(
             )
             if task is not None:
                 return incident
+
     incident = await transition_incident(
         session,
         incident_id=incident.id,
@@ -89,10 +136,31 @@ async def advance_incident_zero_ai(
         to_state=IncidentState.AWAITING_APPROVAL,
         actor_type="SYSTEM",
         actor_id="policy_engine",
-        details={"recommended_next_step": triage["recommended_next_step"]},
+        details={"recommended_next_step": recommended_step or triage["recommended_next_step"]},
+        extra_updates={"ai_summary_jsonb": triage},
     )
     await mint_approval_token(session, incident=incident, triage=triage, settings=settings)
     return incident
+
+
+async def advance_incident_zero_ai(
+    session: AsyncSession,
+    *,
+    incident: Incident,
+    asset_code: str,
+    rule_ids: list[str],
+    summary_hint: str | None,
+    settings: Settings,
+) -> Incident:
+    """Backward-compatible wrapper forwarding to mode-agnostic `advance_incident_pipeline`."""
+    return await advance_incident_pipeline(
+        session,
+        incident=incident,
+        asset_code=asset_code,
+        rule_ids=rule_ids,
+        summary_hint=summary_hint,
+        settings=settings,
+    )
 
 
 async def _find_open_incident(session: AsyncSession, asset_id: UUID) -> Incident | None:
@@ -209,8 +277,9 @@ async def evaluate_and_correlate_for_sensors(
                 if incident is None:
                     raise
 
-            # Newly created incident: advance zero-AI pipeline if still in DETECTED.
-            if incident.state == IncidentState.DETECTED.value and settings.AI_MODE == "OFF":
+            # Newly created incident: advance triage/AI/rover/approval pipeline regardless of
+            # AI_MODE so incidents never stall in DETECTED.
+            if incident.state == IncidentState.DETECTED.value:
                 for al in alerts_sorted:
                     session.add(
                         IncidentEvidence(
@@ -232,7 +301,7 @@ async def evaluate_and_correlate_for_sensors(
                         )
                     )
                 await session.flush()
-                incident = await advance_incident_zero_ai(
+                incident = await advance_incident_pipeline(
                     session,
                     incident=incident,
                     asset_code=asset_code,

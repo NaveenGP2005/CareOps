@@ -1,4 +1,4 @@
-.PHONY: install-pip install-uv up up-all down logs test-unit test-all lint migrate demo-bearing-fault demo-sensor-drift
+.PHONY: install-pip install-uv up up-all down logs test-unit test-all lint migrate bind-telegram demo-bearing-fault demo-sensor-drift
 
 PYTHON ?= python3.12
 COMPOSE := docker compose --profile core
@@ -36,6 +36,10 @@ lint:
 
 migrate:
 	alembic upgrade head
+
+bind-telegram:
+	@test -n "$(TG_ID)" || (echo "Usage: make bind-telegram TG_ID=<numeric_id>" && exit 1)
+	docker exec careops-db sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -c "UPDATE users SET telegram_user_id = $(TG_ID) WHERE username = '\''eng_anita'\'';"'
 
 demo-bearing-fault:
 	python scripts/demo_bearing_fault.py

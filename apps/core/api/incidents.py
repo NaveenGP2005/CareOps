@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from apps.core.anomaly.correlator import advance_incident_zero_ai
+from apps.core.anomaly.correlator import advance_incident_pipeline
 from apps.core.config import get_settings
 from apps.core.db.audit import append_audit_event
 from apps.core.db.models import (
@@ -235,15 +235,14 @@ async def create_incident(req: CreateIncidentRequest) -> dict[str, Any]:
             action="INCIDENT_CREATED_MANUAL",
             details_jsonb={"asset_code": req.asset_code, "severity": req.severity.value},
         )
-        if settings.AI_MODE == "OFF":
-            incident = await advance_incident_zero_ai(
-                session,
-                incident=incident,
-                asset_code=req.asset_code,
-                rule_ids=["MANUAL_REPORT"],
-                summary_hint=req.summary,
-                settings=settings,
-            )
+        incident = await advance_incident_pipeline(
+            session,
+            incident=incident,
+            asset_code=req.asset_code,
+            rule_ids=["MANUAL_REPORT"],
+            summary_hint=req.summary,
+            settings=settings,
+        )
         await session.commit()
         return await _serialize_incident_detail(
             session, incident, include_demo_token=include_demo

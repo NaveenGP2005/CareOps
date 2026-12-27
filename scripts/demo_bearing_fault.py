@@ -4,6 +4,7 @@ Usage:
     python scripts/demo_bearing_fault.py
 """
 
+import argparse
 import time
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -14,17 +15,25 @@ API_BASE = "http://127.0.0.1:8000"
 
 
 def _send_readings(
-    client: httpx.Client, vib: float, temp: float, count: int, *, step_sec: int = 5
+    client: httpx.Client,
+    vib: float,
+    temp: float,
+    count: int,
+    *,
+    step_sec: int = 5,
+    base_ts: datetime | None = None,
+    realtime: bool = False,
 ) -> None:
-    base = datetime.now(UTC) + timedelta(seconds=1)
+    base = base_ts or (datetime.now(UTC) + timedelta(seconds=1))
     batch = []
     for i in range(count):
-        ts = (base + timedelta(seconds=i * step_sec)).isoformat()
+        ts = (datetime.now(UTC) if realtime else (base + timedelta(seconds=i * step_sec)))
+        tick_readings = []
         for code, metric, val, unit in (
             ("SENS-CHW01-VIB-DE", "vibration_rms_mms", vib, "mm/s"),
             ("SENS-CHW01-BRG-TEMP", "bearing_temp_c", temp, "degC"),
         ):
-            batch.append(
+            tick_readings.append(
                 {
                     "schema_version": "1.0",
                     "message_id": f"demo-brg-{uuid4().hex[:10]}",
@@ -38,14 +47,30 @@ def _send_readings(
                     "unit": unit,
                     "operating_state": "RUNNING_STEADY",
                     "quality_flag": "GOOD",
-                    "recorded_at": ts,
+                    "recorded_at": ts.isoformat(),
                 }
             )
-    resp = client.post(f"{API_BASE}/api/v1/telemetry/readings", json=batch)
-    resp.raise_for_status()
+        if realtime:
+            resp = client.post(f"{API_BASE}/api/v1/telemetry/readings", json=tick_readings)
+            resp.raise_for_status()
+            if i < count - 1:
+                time.sleep(step_sec)
+        else:
+            batch.extend(tick_readings)
+    if batch:
+        resp = client.post(f"{API_BASE}/api/v1/telemetry/readings", json=batch)
+        resp.raise_for_status()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="CareOps CHW-PUMP-01 bearing fault demo")
+    parser.add_argument(
+        "--realtime",
+        action="store_true",
+        help="Stream recovery readings over real wall-clock 60s instead of fast timestamp span",
+    )
+    args = parser.parse_args(argv)
+
     print("=== CareOps Demo: CHW-PUMP-01 Bearing Degradation Closed Loop ===")
     with httpx.Client(timeout=15.0) as client:
         client.post(f"{API_BASE}/api/v1/dev/faults/reset").raise_for_status()
@@ -100,8 +125,23 @@ def main() -> int:
             f"{API_BASE}/api/v1/maintenance/{wo_code}/complete",
             json={"human_signoff_by": "eng_anita", "notes": "SKF 6208-2RS replaced."},
         ).raise_for_status()
-        print("[4/5] Work order completed -> feeding 12 clean ticks (60s recovery gate)...")
-        _send_readings(client, vib=1.12, temp=50.5, count=14, step_sec=1)
+        client.post(f"{API_BASE}/api/v1/dev/faults/reset").raise_for_status()
+        print("[4/5] Work order completed -> feeding 13 clean ticks spanning 60s (5s cadence)...")
+        _send_readings(
+            client,
+            vib=1.12,
+            temp=50.5,
+            count=13,
+            step_sec=5,
+            base_ts=datetime.now(UTC) + timedelta(seconds=10),
+            realtime=args.realtime,
+        )
+        rec = client.get(f"{API_BASE}/api/v1/incidents/{inc['id']}/recovery").json()
+        print(
+            f"      Recovery gate: verified={rec.get('verified')}, "
+            f"ticks={rec.get('consecutive_good_readings')}/{rec.get('required_good_readings')}, "
+            f"elapsed={rec.get('elapsed_window_sec')}s"
+        )
 
         pm = client.get(f"{API_BASE}/api/v1/incidents/{inc['id']}/postmortem")
         if pm.status_code == 200:

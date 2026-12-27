@@ -37,7 +37,7 @@ Every payload carries an explicit `data_origin` enum so synthetic/simulated data
 | :--- | :--- | :--- |
 | `SYNTHETIC_TWIN` | Deterministic coupled-physics plant-room simulator (`SIM_SEED=42`, `:8010`). | Real hospital BMS data. |
 | `PUBLIC_BENCHMARK` | Offline CC-licensed datasets (`MIMII`, `HUST`, `Mendeley Thermal v3`) fetched on demand via `datasets/fetch_datasets.py`. | Live hospital telemetry or clinical measurements. |
-| `SIMULATED_ROBOT` | ROS 2 Jazzy `ROVER-01` (`LOOPBACK_2D` grid-A* baseline; optional Gazebo Harmonic SDF world). | Physical robot hardware. |
+| `SIMULATED_ROBOT` | ROS 2 Jazzy `ROVER-01` (`LOOPBACK_2D` grid-A* baseline; optional Gazebo Harmonic SDF world). Live acoustic scores emit `DETERMINISTIC_SPECTRAL_FALLBACK` until a trained `MIMII_PUMP_6DB_AE_V1` artifact is loaded in Pass 2. | Physical robot hardware or trained live AE inference. |
 | `LIVE_FACILITY_FUTURE` | Reserved schema contract for future BMS integration. | Implemented today. |
 
 ---

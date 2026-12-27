@@ -314,6 +314,7 @@ class Approval(Base):
     )
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     proposed_action_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    proposed_action_jsonb: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     required_role: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

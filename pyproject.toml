@@ -58,4 +58,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+markers = [
+    "live_stack: requires full running Docker Compose stack (core-api, simulator, rover)",
+]
 

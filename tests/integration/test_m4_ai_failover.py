@@ -251,6 +251,7 @@ async def test_gemini_503_and_429_failover_cleanly(
         assert meta["db_role"] == "careops_ai_ro"
 
 
+@pytest.mark.live_stack
 async def test_api_investigate_off_mode_persists_report_and_audit(
     rw_engine: AsyncEngine,
 ) -> None:
@@ -287,6 +288,7 @@ async def test_api_investigate_off_mode_persists_report_and_audit(
         assert ok is True, err
 
 
+@pytest.mark.live_stack
 async def test_pass2_rover_ir_disproves_drift_via_api(rw_engine: AsyncEngine) -> None:
     async with AsyncSession(rw_engine, expire_on_commit=False) as rw:
         inc = await _prepare_drift_incident(

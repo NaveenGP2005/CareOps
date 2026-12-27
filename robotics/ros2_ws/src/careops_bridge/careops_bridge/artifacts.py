@@ -54,7 +54,7 @@ def _compute_acoustic_score(vibration_rms_mms: float) -> tuple[float, str]:
         res = AcousticAnomalyScorer().score_waveform(waveform, sample_rate=sr)
         return float(res["acoustic_anomaly_score"]), str(res["model_source"])
     score = max(0.05, min(0.98, round((vibration_rms_mms - 0.9) / 3.2, 3)))
-    return score, "DETERMINISTIC_SPECTRAL_FALLBACK_V1"
+    return score, "DETERMINISTIC_SPECTRAL_FALLBACK"
 
 
 def _thermal_color(norm: float) -> tuple[int, int, int]:

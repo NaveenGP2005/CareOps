@@ -1,6 +1,7 @@
 """Deterministic zero-AI policy engine, token minting, atomic RBAC redemption & inventory."""
 
 import hashlib
+import hmac
 import json
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -38,6 +39,8 @@ from careops_schemas import (
     Severity,
 )
 
+POLICY_VERSION = "v1.1"
+
 ROLE_LEVEL: dict[str, int] = {
     "TECHNICIAN": 1,
     "DUTY_ENGINEER": 2,
@@ -47,6 +50,35 @@ ROLE_LEVEL: dict[str, int] = {
 
 def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def canonical_action_package(
+    *,
+    incident_id: UUID | str,
+    asset_code: str,
+    action_type: str,
+    remediation_steps: list[str] | None = None,
+    spare_parts: list[dict[str, Any]] | None = None,
+    spare_parts_skus: list[str] | None = None,
+    policy_version: str = POLICY_VERSION,
+) -> dict[str, Any]:
+    """Build the immutable canonical action snapshot hashed into `proposed_action_hash`."""
+    if spare_parts is not None:
+        norm_parts = [
+            {"sku": str(p["sku"]), "qty": int(p.get("qty", 1))}
+            for p in spare_parts
+        ]
+    else:
+        norm_parts = [{"sku": str(sku), "qty": 1} for sku in (spare_parts_skus or [])]
+
+    return {
+        "policy_version": policy_version,
+        "incident_id": str(incident_id),
+        "asset_code": str(asset_code),
+        "action_type": str(action_type),
+        "remediation_steps": [str(s) for s in (remediation_steps or [])],
+        "spare_parts": sorted(norm_parts, key=lambda p: (p["sku"], p["qty"])),
+    }
 
 
 def hash_action(payload: dict[str, Any]) -> str:
@@ -127,17 +159,24 @@ async def mint_approval_token(
     triage: dict[str, Any],
     settings: Settings,
 ) -> tuple[Approval, str]:
-    """Mint single-use SHA-256 hashed approval token; store raw token in outbox_events only."""
+    """Mint single-use SHA-256 hashed approval token with frozen canonical action snapshot."""
     # 18 random bytes -> 24 URL-safe chars (144-bit entropy) so `apv:A:<token>` is 30 bytes (<=64).
     raw_token = secrets.token_urlsafe(18)
     token_hash = hash_token(raw_token)
-    action_hash = hash_action(
-        {
-            "incident_id": str(incident.id),
-            "action_type": triage["action_type"],
-            "spare_parts_skus": triage.get("spare_parts_skus", []),
-        }
+    asset = await session.get(Asset, incident.asset_id)
+    asset_code = asset.asset_code if asset is not None else "UNKNOWN"
+    steps = list(triage.get("steps") or [])
+    if not steps and isinstance(triage.get("ai_report"), dict):
+        steps = list((triage["ai_report"].get("proposed_remediation") or {}).get("steps") or [])
+    action_pkg = canonical_action_package(
+        incident_id=incident.id,
+        asset_code=asset_code,
+        action_type=triage["action_type"],
+        remediation_steps=steps,
+        spare_parts=triage.get("spare_parts"),
+        spare_parts_skus=triage.get("spare_parts_skus", []),
     )
+    action_hash = hash_action(action_pkg)
     sev = Severity(incident.severity)
     ttl_sec = (
         settings.APPROVAL_TTL_SEV1_SEC
@@ -152,6 +191,7 @@ async def mint_approval_token(
         incident_id=incident.id,
         token_hash=token_hash,
         proposed_action_hash=action_hash,
+        proposed_action_jsonb=action_pkg,
         required_role=required_role,
         status="PENDING",
         expires_at=expires_at,
@@ -169,7 +209,8 @@ async def mint_approval_token(
                 "token": raw_token,
                 "required_role": required_role,
                 "expires_at": expires_at.isoformat(),
-                "action_type": triage["action_type"],
+                "action_type": action_pkg["action_type"],
+                "policy_version": action_pkg["policy_version"],
             },
             status="PENDING",
             attempts=0,
@@ -188,6 +229,7 @@ async def mint_approval_token(
             "incident_id": str(incident.id),
             "required_role": required_role,
             "expires_at": expires_at.isoformat(),
+            "policy_version": action_pkg["policy_version"],
             "proposed_action_hash": action_hash,
         },
     )
@@ -283,6 +325,52 @@ async def redeem_approval_token(
         )
 
     now = datetime.now(UTC)
+    if existing.proposed_action_jsonb is None:
+        await append_audit_event(
+            session,
+            actor_type="USER",
+            actor_id=user.username,
+            entity_type="approval",
+            entity_id=str(existing.id),
+            action="APPROVAL_ACTION_SNAPSHOT_MISSING",
+            details_jsonb={
+                "incident_id": str(existing.incident_id),
+                "decided_via": decided_via,
+            },
+        )
+        await session.commit()
+        raise ApprovalError(
+            "Approval record is missing its frozen action snapshot.",
+            status_code=409,
+        )
+
+    recomputed_hash = hash_action(existing.proposed_action_jsonb)
+    if not hmac.compare_digest(recomputed_hash, existing.proposed_action_hash):
+        await append_audit_event(
+            session,
+            actor_type="USER",
+            actor_id=user.username,
+            entity_type="approval",
+            entity_id=str(existing.id),
+            action="APPROVAL_ACTION_HASH_MISMATCH",
+            details_jsonb={
+                "incident_id": str(existing.incident_id),
+                "stored_hash": existing.proposed_action_hash,
+                "recomputed_hash": recomputed_hash,
+                "decided_via": decided_via,
+            },
+        )
+        await session.commit()
+        raise ApprovalError(
+            "Frozen action snapshot failed SHA-256 integrity verification.",
+            status_code=409,
+            extra={
+                "stored_hash": existing.proposed_action_hash,
+                "recomputed_hash": recomputed_hash,
+            },
+        )
+
+    frozen_action = dict(existing.proposed_action_jsonb)
     new_status = (
         "APPROVED"
         if decision == ApprovalDecision.APPROVE
@@ -387,37 +475,43 @@ async def redeem_approval_token(
 
         asset = await session.get(Asset, incident.asset_id)
         zone = await session.get(Zone, asset.zone_id) if asset else None
-        triage = incident.ai_summary_jsonb or {}
-        skus: list[str] = list(triage.get("spare_parts_skus") or [])
-        action_type = triage.get(
-            "action_type", RemediationActionType.MANUAL_PLANT_INSPECTION.value
+        # Strictly execute the frozen approved action snapshot (never mutable ai_summary_jsonb).
+        frozen_parts: list[dict[str, Any]] = list(frozen_action.get("spare_parts") or [])
+        action_type = str(
+            frozen_action.get("action_type", RemediationActionType.MANUAL_PLANT_INSPECTION.value)
         )
+        frozen_steps: list[str] = list(frozen_action.get("remediation_steps") or [])
 
         if zone is not None:
-            for sku in skus:
+            for part in frozen_parts:
+                sku = str(part["sku"])
+                qty = int(part.get("qty", 1))
+                if qty <= 0:
+                    continue
                 res = (
                     await session.execute(
                         update(InventoryItem)
                         .where(
                             InventoryItem.hospital_id == zone.hospital_id,
                             InventoryItem.sku == sku,
-                            InventoryItem.qty_available >= 1,
+                            InventoryItem.qty_available >= qty,
                         )
                         .values(
-                            qty_available=InventoryItem.qty_available - 1,
-                            qty_reserved=InventoryItem.qty_reserved + 1,
+                            qty_available=InventoryItem.qty_available - qty,
+                            qty_reserved=InventoryItem.qty_reserved + qty,
                         )
                         .returning(InventoryItem.sku)
                     )
                 ).scalar_one_or_none()
                 if res is None:
                     raise InventoryInsufficientError(
-                        f"Spare part '{sku}' is out of stock or unavailable.",
-                        extra={"sku": sku},
+                        f"Spare part '{sku}' (qty={qty}) is out of stock or unavailable.",
+                        extra={"sku": sku, "qty": qty},
                     )
                 reserved_skus.append(sku)
 
         work_order_code = f"WO-{now.year}-{uuid4().hex[:6].upper()}"
+        steps_note = f" Steps: {'; '.join(frozen_steps)}." if frozen_steps else ""
         wo = MaintenanceAssignmentRow(
             id=uuid4(),
             work_order_code=work_order_code,
@@ -428,8 +522,9 @@ async def redeem_approval_token(
             action_type=action_type,
             status=MaintenanceStatus.IN_PROGRESS.value,
             notes=(
-                f"Authorized via {decided_via} by {user.username}. "
-                f"Reserved parts: {', '.join(reserved_skus) or 'None'}."
+                f"Authorized via {decided_via} by {user.username} "
+                f"(policy={frozen_action.get('policy_version', POLICY_VERSION)}). "
+                f"Reserved parts: {', '.join(reserved_skus) or 'None'}.{steps_note}"
             ),
             started_at=now,
         )

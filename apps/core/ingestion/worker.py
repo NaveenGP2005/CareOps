@@ -12,6 +12,7 @@ import aiomqtt
 
 from apps.core.config import get_settings
 from apps.core.db.session import dispose_engines, get_rw_session_factory
+from apps.core.incidents.errors import CareOpsDomainError
 from apps.core.ingestion.service import TelemetryIngestionService
 from apps.core.robot_orchestrator.service import (
     handle_inspection_report,
@@ -100,7 +101,14 @@ async def run_worker() -> None:
                                     await handle_robot_status(r_session, raw_obj, settings)
                                     await r_session.commit()
                                 elif topic_str.endswith("/reports"):
-                                    await handle_inspection_report(r_session, raw_obj, settings)
+                                    try:
+                                        await handle_inspection_report(r_session, raw_obj, settings)
+                                    except CareOpsDomainError as exc:
+                                        logger.warning(
+                                            "Ignoring stale/invalid robot report on %s: %s",
+                                            topic_str,
+                                            exc.detail,
+                                        )
                             _touch_heartbeat()
                             continue
                         res = await service.ingest_raw_payload(message.payload, source="mqtt")
